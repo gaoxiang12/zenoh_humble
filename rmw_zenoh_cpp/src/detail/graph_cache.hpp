@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -111,9 +112,9 @@ public:
   explicit GraphCache(const zenoh::Id & zid);
 
   // Parse a PUT message over a token's key-expression and update the graph.
-  void parse_put(const std::string & keyexpr, bool ignore_from_current_session = false);
+  void parse_put(std::string_view keyexpr, bool ignore_from_current_session = false);
   // Parse a DELETE message over a token's key-expression and update the graph.
-  void parse_del(const std::string & keyexpr, bool ignore_from_current_session = false);
+  void parse_del(std::string_view keyexpr, bool ignore_from_current_session = false);
 
   rmw_ret_t get_node_names(
     rcutils_string_array_t * node_names,

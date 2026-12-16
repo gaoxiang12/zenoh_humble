@@ -23,15 +23,24 @@
 // which can lead to deadlocks in rmw_zenoh especially when multiple threads
 // invoke GraphCache::parse_put() and GraphCache::parse_del() functions.
 // See https://github.com/ros2/rmw_zenoh/issues/182 for more details.
-#define RMW_ZENOH_LOG_DEBUG_NAMED(...) {rmw_zenoh_cpp::Logger::get().log_named( \
-      RCUTILS_LOG_SEVERITY_DEBUG, __func__, __FILE__, __LINE__, __VA_ARGS__);}
-#define RMW_ZENOH_LOG_ERROR_NAMED(...) {rmw_zenoh_cpp::Logger::get().log_named( \
-      RCUTILS_LOG_SEVERITY_ERROR, __func__, __FILE__, __LINE__, __VA_ARGS__);}
-#define RMW_ZENOH_LOG_FATAL_NAMED(...) {rmw_zenoh_cpp::Logger::get().log_named( \
-      RCUTILS_LOG_SEVERITY_FATAL, __func__, __FILE__, __LINE__, __VA_ARGS__);}
-#define RMW_ZENOH_LOG_INFO_NAMED(...) {rmw_zenoh_cpp::Logger::get().log_named( \
-      RCUTILS_LOG_SEVERITY_INFO, __func__, __FILE__, __LINE__, __VA_ARGS__);}
-#define RMW_ZENOH_LOG_WARN_NAMED(...) {rmw_zenoh_cpp::Logger::get().log_named( \
-      RCUTILS_LOG_SEVERITY_WARN, __func__, __FILE__, __LINE__, __VA_ARGS__);}
+#if defined(__GNUC__) || defined(__clang__)
+#define RMW_ZENOH_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RMW_ZENOH_UNLIKELY(x) (x)
+#endif
+
+#define RMW_ZENOH_LOG_AT(level, ...) \
+  { \
+    const auto & rmw_zenoh_logger_ = rmw_zenoh_cpp::Logger::get(); \
+    if (RMW_ZENOH_UNLIKELY(rmw_zenoh_logger_.should_log(level))) { \
+      rmw_zenoh_logger_.log_named(level, __func__, __FILE__, __LINE__, __VA_ARGS__); \
+    } \
+  }
+
+#define RMW_ZENOH_LOG_DEBUG_NAMED(...) RMW_ZENOH_LOG_AT(RCUTILS_LOG_SEVERITY_DEBUG, __VA_ARGS__)
+#define RMW_ZENOH_LOG_ERROR_NAMED(...) RMW_ZENOH_LOG_AT(RCUTILS_LOG_SEVERITY_ERROR, __VA_ARGS__)
+#define RMW_ZENOH_LOG_FATAL_NAMED(...) RMW_ZENOH_LOG_AT(RCUTILS_LOG_SEVERITY_FATAL, __VA_ARGS__)
+#define RMW_ZENOH_LOG_INFO_NAMED(...) RMW_ZENOH_LOG_AT(RCUTILS_LOG_SEVERITY_INFO, __VA_ARGS__)
+#define RMW_ZENOH_LOG_WARN_NAMED(...) RMW_ZENOH_LOG_AT(RCUTILS_LOG_SEVERITY_WARN, __VA_ARGS__)
 
 #endif   // DETAIL__LOGGING_MACROS_HPP_

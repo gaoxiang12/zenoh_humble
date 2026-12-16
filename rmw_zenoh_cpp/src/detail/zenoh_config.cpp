@@ -46,6 +46,7 @@ static const std::unordered_map<ConfigurableEntity,
 static const char * router_check_attempts_envar = "ZENOH_ROUTER_CHECK_ATTEMPTS";
 static const char * zenoh_shm_alloc_size_envar = "ZENOH_SHM_ALLOC_SIZE";
 static const char * zenoh_shm_message_size_threshold_envar = "ZENOH_SHM_MESSAGE_SIZE_THRESHOLD";
+static const char * zenoh_disable_graph_cache_envar = "RMW_ZENOH_DISABLE_GRAPH_CACHE";
 /// Allow users to override the configuration using key-value pairs.
 /// The supporting syntax is "key1=value2;key2=value2;...". For instance,
 /// ZENOH_CONFIG_OVERRIDE='listen/endpoints=["tcp/127.0.0.1:7448"];scouting/multicast/enabled=true'
@@ -218,6 +219,19 @@ std::optional<size_t> zenoh_shm_message_size_threshold()
   }
 
   return std::nullopt;
+}
+
+///=============================================================================
+bool zenoh_disable_graph_cache()
+{
+  const char * envar_value = nullptr;
+  if (NULL != rcutils_get_env(zenoh_disable_graph_cache_envar, &envar_value) ||
+    envar_value == nullptr)
+  {
+    return false;
+  }
+  return (envar_value[0] == '1' && envar_value[1] == '\0') ||
+         std::string(envar_value) == "true";
 }
 
 }  // namespace rmw_zenoh_cpp

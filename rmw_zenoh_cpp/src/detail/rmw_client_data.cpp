@@ -174,6 +174,13 @@ ClientData::ClientData(
   is_shutdown_(false),
   initialized_(false)
 {
+  if (rmw_node_ != nullptr && rmw_node_->context != nullptr &&
+    rmw_node_->context->impl != nullptr)
+  {
+    auto * context_impl = static_cast<rmw_context_impl_s *>(rmw_node_->context->impl);
+    buffer_pool_ = context_impl->serialization_buffer_pool();
+  }
+
   std::string liveliness_keyexpr = this->entity_->liveliness_keyexpr();
   zenoh::ZResult result;
   this->token_ = sess_->liveliness_declare_token(
@@ -214,11 +221,14 @@ std::array<uint8_t, 16> ClientData::copy_gid() const
 ///=============================================================================
 void ClientData::add_new_reply(std::unique_ptr<ZenohReply> reply)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
+  // Declared before lock so evicted reply payload is destroyed outside mutex_.
+  std::unique_ptr<ZenohReply> evicted;
+  std::unique_lock<std::mutex> lock(mutex_);
   const rmw_qos_profile_t adapted_qos_profile =
     entity_->topic_info().value().qos_;
   if (adapted_qos_profile.history != RMW_QOS_POLICY_HISTORY_KEEP_ALL &&
-    reply_queue_.size() >= adapted_qos_profile.depth)
+    reply_queue_.size() >= adapted_qos_profile.depth &&
+    !reply_queue_.empty())
   {
     // Log warning if message is discarded due to hitting the queue depth
     RMW_ZENOH_LOG_ERROR_NAMED(
@@ -227,17 +237,15 @@ void ClientData::add_new_reply(std::unique_ptr<ZenohReply> reply)
       "for client for %s",
       adapted_qos_profile.depth,
       this->entity_->topic_info().value().topic_keyexpr_.c_str());
+    evicted = std::move(reply_queue_.front());
     reply_queue_.pop_front();
   }
   reply_queue_.emplace_back(std::move(reply));
 
-  // Since we added new data, trigger user callback and guard condition if they are available
+  // Notify wait sets under mutex_, then trigger user callback without holding mutex_.
+  wait_set_data_.notify_all();
+  lock.unlock();
   data_callback_mgr_.trigger_callback();
-  for (rmw_wait_set_data_t * wait_set_data : wait_set_data_) {
-    std::lock_guard<std::mutex> wait_set_lock(wait_set_data->condition_mutex);
-    wait_set_data->triggered = true;
-    wait_set_data->condition_variable.notify_one();
-  }
 }
 
 ///=============================================================================
@@ -246,17 +254,20 @@ rmw_ret_t ClientData::take_response(
   void * ros_response,
   bool * taken)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   *taken = false;
 
-  if (this->is_shutdown() || reply_queue_.empty()) {
-    // This tells rcl that the check for a new message was done, but no messages have come in yet.
-    return RMW_RET_OK;
+  std::unique_ptr<ZenohReply> latest_reply;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (this->is_shutdown() || reply_queue_.empty()) {
+      // This tells rcl that the check for a new message was done, but no messages have come in yet.
+      return RMW_RET_OK;
+    }
+    latest_reply = std::move(reply_queue_.front());
+    reply_queue_.pop_front();
   }
-  std::unique_ptr<ZenohReply> latest_reply = std::move(reply_queue_.front());
-  reply_queue_.pop_front();
 
-  auto & reply = latest_reply->get_sample();
+  const auto & reply = latest_reply->get_sample();
 
   if (!reply.is_ok()) {
     RMW_SET_ERROR_MSG("invalid reply sample");
@@ -265,9 +276,11 @@ rmw_ret_t ClientData::take_response(
 
   const zenoh::Sample & sample = reply.get_ok();
 
-  // Object that manages the raw buffer
-  std::vector<uint8_t> payload = sample.get_payload().as_vector();
-  if (payload.size() == 0) {
+  // Borrow contiguous slice directly when possible; linearize only if fragmented.
+  std::vector<uint8_t> payload_scratch;
+  const auto [payload_ptr, payload_size] = borrowed_payload_view(
+    sample.get_payload(), payload_scratch);
+  if (payload_ptr == nullptr || payload_size == 0) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
       "ClientData not able to get slice data");
@@ -283,7 +296,7 @@ rmw_ret_t ClientData::take_response(
   }
 
   eprosima::fastcdr::FastBuffer fastbuffer(
-    reinterpret_cast<char *>(const_cast<uint8_t *>(payload.data())), payload.size());
+    reinterpret_cast<char *>(const_cast<uint8_t *>(payload_ptr)), payload_size);
 
   // Object that serializes the data
   rmw_zenoh_cpp::Cdr deser(fastbuffer);
@@ -323,7 +336,6 @@ rmw_ret_t ClientData::send_request(
   const void * ros_request,
   int64_t * sequence_id)
 {
-  std::unique_lock<std::mutex> lock(mutex_);
   if (this->is_shutdown()) {
     return RMW_RET_OK;
   }
@@ -334,26 +346,37 @@ rmw_ret_t ClientData::send_request(
     return RMW_RET_INVALID_ARGUMENT;
   }
 
-  size_t max_data_length = (
+  const size_t max_data_length = (
     request_type_support_->get_estimated_serialized_size(
       ros_request, request_type_support_impl_));
 
-  // Init serialized message byte array
-  char * request_bytes = static_cast<char *>(allocator->allocate(
-      max_data_length,
-      allocator->state));
-  if (!request_bytes) {
-    RMW_SET_ERROR_MSG("failed allocate request message bytes");
-    return RMW_RET_ERROR;
+  uint8_t * request_bytes = nullptr;
+  std::optional<BufferPool::Buffer> pool_buf;
+  if (buffer_pool_ != nullptr) {
+    pool_buf = buffer_pool_->allocate(max_data_length);
+  }
+  if (pool_buf.has_value() && pool_buf->data != nullptr) {
+    request_bytes = pool_buf->data;
+  } else {
+    request_bytes = static_cast<uint8_t *>(allocator->allocate(
+        max_data_length, allocator->state));
+    if (request_bytes == nullptr) {
+      RMW_SET_ERROR_MSG("failed allocate request message bytes");
+      return RMW_RET_ERROR;
+    }
   }
   auto always_free_request_bytes = rcpputils::make_scope_exit(
-    [request_bytes, allocator]() {
+    [request_bytes, allocator, &pool_buf, & buffer_pool = buffer_pool_]() {
+      if (pool_buf.has_value() && pool_buf->data != nullptr && buffer_pool != nullptr) {
+        buffer_pool->deallocate(*pool_buf);
+        return;
+      }
       allocator->deallocate(request_bytes, allocator->state);
     });
 
-  // Object that manages the raw buffer
-  eprosima::fastcdr::FastBuffer fastbuffer(request_bytes, max_data_length);
-  // Object that serializes the data
+  // Serialize directly into the pooled/allocated buffer and transfer ownership without copying.
+  eprosima::fastcdr::FastBuffer fastbuffer(
+    reinterpret_cast<char *>(request_bytes), max_data_length);
   Cdr ser(fastbuffer);
   if (!request_type_support_->serialize_ros_message(
       ros_request,
@@ -362,26 +385,24 @@ rmw_ret_t ClientData::send_request(
   {
     return RMW_RET_ERROR;
   }
-  size_t data_length = ser.get_serialized_data_length();
-  *sequence_id = sequence_number_++;
+  const size_t data_length = ser.get_serialized_data_length();
+  *sequence_id = static_cast<int64_t>(sequence_number_.fetch_add(1, std::memory_order_relaxed));
 
-  // Send request
   auto opts = zenoh::Querier::GetOptions::create_default();
-  int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
+  const int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
   opts.attachment = rmw_zenoh_cpp::AttachmentData(
     *sequence_id, source_timestamp, entity_->copy_gid()).serialize_to_zbytes();
 
-  std::vector<uint8_t> raw_bytes(
-    reinterpret_cast<const uint8_t *>(request_bytes),
-    reinterpret_cast<const uint8_t *>(request_bytes) + data_length);
-  opts.payload = zenoh::Bytes(std::move(raw_bytes));
+  if (pool_buf.has_value() && pool_buf->data != nullptr) {
+    opts.payload = buffer_pool_->make_zbytes(*pool_buf, data_length);
+  } else {
+    opts.payload = make_zbytes_from_allocator(request_bytes, data_length, allocator);
+  }
+  always_free_request_bytes.cancel();
 
   std::weak_ptr<rmw_zenoh_cpp::ClientData> client_data = shared_from_this();
   zenoh::ZResult result;
   std::string parameters;
-  // We explicitly release the mutex here to avoid an ABBA deadlock as
-  // documented in https://github.com/ros2/rmw_zenoh/issues/484.
-  lock.unlock();
   querier_.get(
     parameters,
     [client_data](const zenoh::Reply & reply) {
@@ -457,7 +478,7 @@ void ClientData::set_on_new_response_callback(
   rmw_event_callback_t callback,
   const void * user_data)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
+  // No mutex_ here: data_callback_mgr_ has its own synchronization.
   data_callback_mgr_.set_callback(user_data, std::move(callback));
 }
 

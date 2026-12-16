@@ -14,6 +14,7 @@
 
 #include "rmw_context_impl_s.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -23,9 +24,11 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <zenoh.hxx>
 
@@ -90,12 +93,14 @@ public:
     zenoh::ZResult result;
     // no synchronization is needed here since undeclare will block
     // until inflight callbacks are finished
-    std::move(graph_subscriber_).value().undeclare(&result);
-    if (result != Z_OK) {
-      RMW_ZENOH_LOG_ERROR_NAMED(
-        "rmw_zenoh_cpp",
-        "Unable to undeclare the liveliness token");
-      return RMW_RET_ERROR;
+    if (graph_subscriber_.has_value()) {
+      std::move(graph_subscriber_).value().undeclare(&result);
+      if (result != Z_OK) {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp",
+          "Unable to undeclare the liveliness token");
+        return RMW_RET_ERROR;
+      }
     }
 
     // Explicitly close the session before releasing our shared_ptr reference.
@@ -223,9 +228,9 @@ public:
     nodes_.erase(node);
   }
 
-  void update_graph_cache(const zenoh::Sample & sample_kind, const std::string & keystr)
+  void update_graph_cache(zenoh::SampleKind kind, std::string_view keystr)
   {
-    switch (sample_kind.get_kind()) {
+    switch (kind) {
       case zenoh::SampleKind::Z_SAMPLE_KIND_PUT:
         graph_cache_->parse_put(keystr);
         break;
@@ -409,25 +414,26 @@ private:
     }
 
     // Verify if the zenoh router is running if configured.
+    // Poll with exponential backoff inside each 1-second attempt window so startup
+    // proceeds quickly when the router connects early while keeping the same total
+    // timeout budget and 1-second warning cadence.
     const std::optional<uint64_t> configured_connection_attempts =
       rmw_zenoh_cpp::zenoh_router_check_attempts();
     if (configured_connection_attempts.has_value()) {
       uint64_t connection_attempts = 0;
-      // Retry until the connection is successful.
-      constexpr std::chrono::milliseconds sleep_time(1000);
-      constexpr int64_t ticks_between_print(std::chrono::milliseconds(1000) / sleep_time);
-      do {
-        zenoh::ZResult result;
-        const auto zids = this->session_->get_routers_z_id(&result);
-        if (result == Z_OK && !zids.empty()) {
+      constexpr std::chrono::milliseconds kAttemptWindow(1000);
+      constexpr std::chrono::milliseconds kInitialBackoff(10);
+      constexpr std::chrono::milliseconds kMaxBackoff(250);
+      while (connection_attempts < configured_connection_attempts.value()) {
+        zenoh::ZResult check_result;
+        const auto zids = this->session_->get_routers_z_id(&check_result);
+        if (check_result == Z_OK && !zids.empty()) {
           break;
         }
-        if ((connection_attempts % ticks_between_print) == 0) {
-          RMW_ZENOH_LOG_WARN_NAMED(
-            "rmw_zenoh_cpp",
-            "Unable to connect to a Zenoh router. "
-            "Have you started a router with `ros2 run rmw_zenoh_cpp rmw_zenohd`?");
-        }
+        RMW_ZENOH_LOG_WARN_NAMED(
+          "rmw_zenoh_cpp",
+          "Unable to connect to a Zenoh router. "
+          "Have you started a router with `ros2 run rmw_zenoh_cpp rmw_zenohd`?");
         if (++connection_attempts >= configured_connection_attempts.value()) {
           RMW_ZENOH_LOG_WARN_NAMED(
             "rmw_zenoh_cpp",
@@ -440,58 +446,34 @@ private:
             configured_connection_attempts.value());
           break;
         }
-        std::this_thread::sleep_for(sleep_time);
-      } while(connection_attempts < configured_connection_attempts.value());
-    }
-
-    // Initialize the graph cache.
-    graph_cache_ =
-      std::make_shared<rmw_zenoh_cpp::GraphCache>(this->session_->get_zid());
-    // Setup liveliness subscriptions for discovery.
-    // Query router/liveliness participants to get graph information before the session was started.
-    // We create a blocking channel that is unbounded, ie. `bound` = 0, to receive
-    // replies for the z_liveliness_get() call. This is necessary as if the `bound`
-    // is too low, the channel may starve the zenoh executor of its threads which
-    // would lead to deadlocks when trying to receive replies and block the
-    // execution here.
-    // The blocking channel will return when the sender end is closed which is
-    // the moment the query finishes.
-    // The non-blocking fifo exists only for the use case where we don't want to
-    // block the thread between responses (including the request termination response).
-    // In general, unless we want to cooperatively schedule other tasks on the same
-    // thread as reading the fifo, the blocking fifo will be more appropriate as
-    // the code will be simpler, and if we're just going to spin over the non-blocking
-    // reads until we obtain responses, we'll just be hogging CPU time by convincing
-    // the OS that we're doing actual work when it could instead park the thread.
-
-    // Intuitively use a FIFO channel rather than building it up with a closure and a
-    // handler to FIFO channel
-    zenoh::Session::GetOptions options = zenoh::Session::GetOptions::create_default();
-    options.target = zenoh::QueryTarget::Z_QUERY_TARGET_ALL;
-    options.payload = "";
-
-    auto replies = session_->liveliness_get(
-      liveliness_keyexpr_,
-      zenoh::channels::FifoChannel(SIZE_MAX - 1),
-      zenoh::Session::LivelinessGetOptions::create_default(),
-      &result);
-
-    if (result != Z_OK) {
-      throw std::runtime_error("Error getting liveliness. ");
-    }
-
-    for (auto res = replies.recv(); std::holds_alternative<zenoh::Reply>(res);
-      res = replies.recv())
-    {
-      const zenoh::Reply & reply = std::get<zenoh::Reply>(res);
-      if (reply.is_ok()) {
-        const auto & sample = reply.get_ok();
-        graph_cache_->parse_put(std::string(sample.get_keyexpr().as_string_view()), true);
-      } else {
-        RMW_ZENOH_LOG_DEBUG_NAMED(
-          "rmw_zenoh_cpp", "[rmw_context_impl_s] z_call received an invalid reply.\n");
+        const auto window_end = std::chrono::steady_clock::now() + kAttemptWindow;
+        auto backoff = kInitialBackoff;
+        bool connected = false;
+        while (true) {
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= window_end) {
+            break;
+          }
+          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            window_end - now);
+          const auto step = std::min(backoff, std::max(std::chrono::milliseconds(1), remaining));
+          std::this_thread::sleep_for(step);
+          const auto retry_zids = this->session_->get_routers_z_id(&check_result);
+          if (check_result == Z_OK && !retry_zids.empty()) {
+            connected = true;
+            break;
+          }
+          backoff = std::min(backoff * 2, kMaxBackoff);
+        }
+        if (connected) {
+          break;
+        }
       }
     }
+
+    // Initialize the graph cache (liveliness discovery is started in init() unless disabled).
+    graph_cache_ =
+      std::make_shared<rmw_zenoh_cpp::GraphCache>(this->session_->get_zid());
 
     // Initialize the shm subsystem if shared_memory is enabled in the config
     if (shm_enabled) {
@@ -518,27 +500,41 @@ private:
 
   void init()
   {
-    // Setup the liveliness subscriber to receives updates from the ROS graph
-    // and update the graph cache.
+    if (rmw_zenoh_cpp::zenoh_disable_graph_cache()) {
+      RMW_ZENOH_LOG_INFO_NAMED(
+        "rmw_zenoh_cpp",
+        "RMW_ZENOH_DISABLE_GRAPH_CACHE is enabled; skipping @ros2_lv graph discovery.");
+      return;
+    }
+
+    // Subscribe to live liveliness updates (history = false) FIRST while buffering events,
+    // then run a single synchronous liveliness_get() snapshot and replay buffered updates
+    // in order. This avoids the duplicate full-graph fetch/parse from history = true while
+    // keeping the initial graph populated before rmw_init() returns and preserving ordering.
     zenoh::Session::LivelinessSubscriberOptions sub_options =
       zenoh::Session::LivelinessSubscriberOptions::create_default();
-    sub_options.history = true;
+    sub_options.history = false;
 
-    // This can't be in the constructor since shared_from_this() doesn't work there.
     std::weak_ptr<Data> context_impl_data_wp = shared_from_this();
     zenoh::ZResult result;
     graph_subscriber_ = session_->liveliness_declare_subscriber(
       liveliness_keyexpr_,
       [context_impl_data_wp](const zenoh::Sample & sample) {
-        // Update the graph cache.
         std::shared_ptr<Data> context_impl_data = context_impl_data_wp.lock();
         if (context_impl_data == nullptr) {
           RMW_ZENOH_LOG_ERROR_NAMED("rmw_zenoh_cpp", "Unable to obtain context_impl.");
           return;
         }
-        context_impl_data->update_graph_cache(
-          sample,
-          std::string(sample.get_keyexpr().as_string_view()));
+        const std::string_view keystr = sample.get_keyexpr().as_string_view();
+        const zenoh::SampleKind kind = sample.get_kind();
+        if (!context_impl_data->graph_initialized_.load(std::memory_order_acquire)) {
+          std::lock_guard<std::mutex> lock(context_impl_data->graph_init_mutex_);
+          if (!context_impl_data->graph_initialized_.load(std::memory_order_relaxed)) {
+            context_impl_data->pending_graph_events_.emplace_back(kind, std::string(keystr));
+            return;
+          }
+        }
+        context_impl_data->update_graph_cache(kind, keystr);
       },
       zenoh::closures::none,
       std::move(sub_options),
@@ -548,6 +544,36 @@ private:
       RMW_SET_ERROR_MSG("unable to create zenoh subscription");
       throw std::runtime_error("Unable to subscribe to ROS graph updates.");
     }
+
+    auto replies = session_->liveliness_get(
+      liveliness_keyexpr_,
+      zenoh::channels::FifoChannel(SIZE_MAX - 1),
+      zenoh::Session::LivelinessGetOptions::create_default(),
+      &result);
+    if (result != Z_OK) {
+      throw std::runtime_error("Error getting liveliness. ");
+    }
+
+    for (auto res = replies.recv(); std::holds_alternative<zenoh::Reply>(res);
+      res = replies.recv())
+    {
+      const zenoh::Reply & reply = std::get<zenoh::Reply>(res);
+      if (reply.is_ok()) {
+        const auto & sample = reply.get_ok();
+        graph_cache_->parse_put(sample.get_keyexpr().as_string_view(), true);
+      } else {
+        RMW_ZENOH_LOG_DEBUG_NAMED(
+          "rmw_zenoh_cpp", "[rmw_context_impl_s] z_call received an invalid reply.\n");
+      }
+    }
+
+    std::lock_guard<std::mutex> lock(graph_init_mutex_);
+    for (const auto & [kind, keystr] : pending_graph_events_) {
+      update_graph_cache(kind, keystr);
+    }
+    pending_graph_events_.clear();
+    pending_graph_events_.shrink_to_fit();
+    graph_initialized_.store(true, std::memory_order_release);
   }
 
   // Mutex to lock when accessing members.
@@ -587,6 +613,10 @@ private:
   std::atomic<std::size_t> next_entity_id_;
   // Nodes created from this context.
   std::unordered_map<const rmw_node_t *, std::shared_ptr<rmw_zenoh_cpp::NodeData>> nodes_;
+
+  std::atomic<bool> graph_initialized_{false};
+  std::mutex graph_init_mutex_;
+  std::vector<std::pair<zenoh::SampleKind, std::string>> pending_graph_events_;
 
   zenoh::KeyExpr liveliness_keyexpr_;
 };

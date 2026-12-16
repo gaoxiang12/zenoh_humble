@@ -48,11 +48,15 @@ struct SerializedData
 class TypeSupport
 {
 public:
+  explicit TypeSupport(const message_type_support_callbacks_t * members);
+
   void set_name(const char * name);
 
   const char * get_name() const;
 
   size_t get_estimated_serialized_size(const void * ros_message, const void * impl) const;
+
+  size_t get_exact_serialized_size(const void * ros_message, const void * impl) const;
 
   bool serialize_ros_message(
     const void * ros_message, eprosima::fastcdr::Cdr & ser, const void * impl) const;

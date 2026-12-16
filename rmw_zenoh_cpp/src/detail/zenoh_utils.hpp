@@ -18,8 +18,10 @@
 #include <zenoh.hxx>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
@@ -80,26 +82,39 @@ class Payload
 public:
   explicit Payload(const zenoh::Bytes & bytes);
 
+  Payload(Payload &&) = default;
+  Payload & operator=(Payload &&) = default;
+  Payload(const Payload &) = delete;
+  Payload & operator=(const Payload &) = delete;
+
   ~Payload() = default;
 
   const uint8_t * data() const;
+
+  std::pair<const uint8_t *, size_t> data_and_size() const;
 
   size_t size() const;
 
   bool empty() const;
 
+  void copy_to(uint8_t * dst, size_t len) const;
+
 private:
-  struct Contiguous
-  {
-    zenoh::Slice slice;
-    zenoh::Bytes bytes;
-  };
-  using NonContiguous = std::vector<uint8_t>;
-  using Empty = std::nullptr_t;
-  // Is `std::vector<uint8_t>` in case of a non-contiguous payload
-  // and `zenoh::Slice` plus a `zenoh::Bytes` otherwise.
-  std::variant<NonContiguous, Contiguous, Empty> bytes_;
+  zenoh::Bytes bytes_;
+  mutable std::vector<uint8_t> linearized_;
 };
+
+/// Return a contiguous view into `bytes` without cloning or copying when possible;
+/// for fragmented payloads, linearize into `scratch`.
+std::pair<const uint8_t *, size_t> borrowed_payload_view(
+  const zenoh::Bytes & bytes,
+  std::vector<uint8_t> & scratch);
+
+/// Wrap an allocator-owned buffer into `zenoh::Bytes` without allocating a C++ closure wrapper.
+zenoh::Bytes make_zbytes_from_allocator(
+  uint8_t * data,
+  size_t len,
+  rcutils_allocator_t * allocator);
 
 ///=============================================================================
 struct ShmContext
@@ -108,7 +123,25 @@ struct ShmContext
 
   explicit ShmContext(size_t msgsize_threshold);
 
-  std::optional<zenoh::SharedShmProvider> get_shm_provider(zenoh::Session & session);
+  ShmContext(const ShmContext &) = delete;
+  ShmContext & operator=(const ShmContext &) = delete;
+
+  bool has_cached_provider() const noexcept;
+
+  const zenoh::ShmProvider * get_shm_provider(zenoh::Session & session);
+
+  std::optional<zenoh::ZShmMut> allocate_cached(size_t size) const;
+
+  std::optional<zenoh::ZShmMut> allocate(zenoh::Session & session, size_t size);
+
+private:
+  static std::optional<zenoh::ZShmMut> allocate_from_provider(
+    const zenoh::ShmProvider & provider,
+    size_t size);
+
+  std::atomic<bool> provider_cached_{false};
+  std::mutex provider_mutex_;
+  std::optional<zenoh::SharedShmProvider> cached_provider_;
 };
 
 ///=============================================================================
@@ -132,20 +165,26 @@ private:
 
   ~BufferPool();
 
+  BufferPool(const BufferPool &) = delete;
+  BufferPool & operator=(const BufferPool &) = delete;
+
   std::optional<Buffer> allocate(size_t size);
 
   void deallocate(Buffer buffer);
 
+  /// Transfer ownership of `buffer` to `zenoh::Bytes` using an intrusive header deleter
+  /// (no extra heap allocation for a closure wrapper; safe past `BufferPool` destruction).
+  zenoh::Bytes make_zbytes(Buffer buffer, size_t data_length);
+
 private:
-  std::vector<Buffer> buffers_;
-  std::mutex mutex_;
-  size_t max_size_;
-  size_t size_;
+  struct Impl;
+  friend void buffer_pool_release_context(void * context);
+  Impl * impl_;
   // NOTE(fuzzypixelz): Pooled buffers are recycled with the expectation that they would reside in
-  // cache, thus this this value should be comparable to the size of a modern CPU cache. The default
+  // cache, thus this value should be comparable to the size of a modern CPU cache. The default
   // value (8 MiB) is relatively conservative as CPU cache sizes range from a few MiB to a few
   // hundred MiB.
-  const size_t DEFAULT_MAX_SIZE = 8 * 1024 * 1024;
+  static constexpr size_t DEFAULT_MAX_SIZE = 8 * 1024 * 1024;
 };
 }  // namespace rmw_zenoh_cpp
 

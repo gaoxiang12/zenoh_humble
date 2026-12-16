@@ -148,13 +148,15 @@ private:
   const void * response_type_support_impl_;
   std::unique_ptr<RequestTypeSupport> request_type_support_;
   std::unique_ptr<ResponseTypeSupport> response_type_support_;
+  // Cached serialization buffer pool from context.
+  std::shared_ptr<BufferPool> buffer_pool_;
   // Deque to store the queries in the order they arrive.
   std::deque<std::unique_ptr<ZenohQuery>> query_queue_;
   // Map to store the sequence_number (as given by the client) -> ZenohQuery
   using SequenceToQuery = std::unordered_map<int64_t, std::unique_ptr<ZenohQuery>>;
   std::unordered_map<size_t, SequenceToQuery> sequence_to_query_map_;
   // Wait set data.
-  std::unordered_set<rmw_wait_set_data_t *> wait_set_data_;
+  WaitSetDataSet wait_set_data_;
   // Data callback manager.
   DataCallbackManager data_callback_mgr_;
   // Shutdown flag.

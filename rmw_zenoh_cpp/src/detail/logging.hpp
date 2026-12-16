@@ -15,7 +15,10 @@
 #ifndef DETAIL__LOGGING_HPP_
 #define DETAIL__LOGGING_HPP_
 
-#include <rcutils/logging.h>
+#include <atomic>
+#include <cstddef>
+
+#include "rcutils/logging.h"
 
 namespace rmw_zenoh_cpp
 {
@@ -29,6 +32,12 @@ public:
   // Set the threshold log level.
   void set_log_level(RCUTILS_LOG_SEVERITY new_level);
 
+  // Fast check to skip argument evaluation and variadic call when below threshold.
+  inline bool should_log(RCUTILS_LOG_SEVERITY level) const noexcept
+  {
+    return level >= threshold_level_.load(std::memory_order_relaxed);
+  }
+
   // Log to the console.
   void log_named(
     RCUTILS_LOG_SEVERITY level,
@@ -40,7 +49,7 @@ public:
     ...) const;
 
 private:
-  RCUTILS_LOG_SEVERITY threshold_level_;
+  std::atomic<RCUTILS_LOG_SEVERITY> threshold_level_;
   explicit Logger(RCUTILS_LOG_SEVERITY threshold_level);
 };
 }  // namespace rmw_zenoh_cpp

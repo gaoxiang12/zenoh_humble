@@ -15,6 +15,8 @@
 #ifndef DETAIL__RMW_SUBSCRIPTION_DATA_HPP_
 #define DETAIL__RMW_SUBSCRIPTION_DATA_HPP_
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -24,9 +26,11 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include <zenoh.hxx>
 
@@ -55,6 +59,11 @@ public:
       const zenoh::Bytes & bytes,
       uint64_t recv_ts,
       AttachmentData && attachment);
+
+    Message(Message &&) = default;
+    Message & operator=(Message &&) = default;
+    Message(const Message &) = delete;
+    Message & operator=(const Message &) = delete;
 
     ~Message() = default;
 
@@ -95,7 +104,7 @@ public:
   bool is_shutdown() const;
 
   // Add a new message to the queue.
-  void add_new_message(std::unique_ptr<Message> msg, const std::string & topic_name);
+  void add_new_message(Message && msg, std::string_view topic_name);
 
   bool queue_has_data_and_attach_condition_if_not(rmw_wait_set_data_t * wait_set_data);
 
@@ -105,6 +114,12 @@ public:
     void * ros_message,
     rmw_message_info_t * message_info,
     bool * taken);
+
+  rmw_ret_t take_sequence(
+    size_t count,
+    rmw_message_sequence_t * message_sequence,
+    rmw_message_info_sequence_t * message_info_sequence,
+    size_t * taken);
 
   rmw_ret_t take_serialized_message(
     rmw_serialized_message_t * serialized_message,
@@ -121,6 +136,102 @@ public:
   ~SubscriptionData();
 
 private:
+  class MessageQueue
+  {
+public:
+    static constexpr size_t kMaxRingDepth = 1024;
+
+    MessageQueue(bool keep_all, size_t depth)
+    : keep_all_(keep_all),
+      max_depth_(keep_all ? 0 : std::max<size_t>(1, depth)),
+      use_ring_(!keep_all && max_depth_ <= kMaxRingDepth)
+    {
+      if (use_ring_) {
+        ring_.resize(max_depth_);
+      }
+    }
+
+    bool empty() const noexcept {return count_ == 0;}
+    size_t size() const noexcept {return count_;}
+    size_t max_depth() const noexcept {return max_depth_;}
+    bool keep_all() const noexcept {return keep_all_;}
+
+    bool push_back(Message && msg, std::optional<Message> & evicted)
+    {
+      bool did_evict = false;
+      if (use_ring_) {
+        if (count_ == max_depth_) {
+          evicted.emplace(std::move(*ring_[head_]));
+          ring_[head_].reset();
+          head_ = (head_ + 1 == max_depth_) ? 0 : head_ + 1;
+          --count_;
+          did_evict = true;
+        }
+        ring_[tail_].emplace(std::move(msg));
+        tail_ = (tail_ + 1 == max_depth_) ? 0 : tail_ + 1;
+        ++count_;
+        return did_evict;
+      }
+      if (!keep_all_ && count_ >= max_depth_) {
+        evicted.emplace(std::move(deque_.front()));
+        deque_.pop_front();
+        --count_;
+        did_evict = true;
+      }
+      deque_.emplace_back(std::move(msg));
+      ++count_;
+      return did_evict;
+    }
+
+    Message pop_front()
+    {
+      if (use_ring_) {
+        Message msg = std::move(*ring_[head_]);
+        ring_[head_].reset();
+        head_ = (head_ + 1 == max_depth_) ? 0 : head_ + 1;
+        --count_;
+        return msg;
+      }
+      Message msg = std::move(deque_.front());
+      deque_.pop_front();
+      --count_;
+      return msg;
+    }
+
+    void push_front_if_room(Message && msg)
+    {
+      if (use_ring_) {
+        if (count_ >= max_depth_) {
+          return;
+        }
+        head_ = (head_ == 0) ? (max_depth_ - 1) : (head_ - 1);
+        ring_[head_].emplace(std::move(msg));
+        ++count_;
+        return;
+      }
+      if (!keep_all_ && count_ >= max_depth_) {
+        return;
+      }
+      deque_.emplace_front(std::move(msg));
+      ++count_;
+    }
+
+private:
+    bool keep_all_;
+    size_t max_depth_;
+    bool use_ring_;
+    std::vector<std::optional<Message>> ring_;
+    size_t head_{0};
+    size_t tail_{0};
+    size_t count_{0};
+    std::deque<Message> deque_;
+  };
+
+  using SubVariant = std::variant<
+    std::monostate,
+    zenoh::Subscriber<void>,
+    zenoh::ext::AdvancedSubscriber<void>>;
+
   SubscriptionData(
     const rmw_node_t * rmw_node,
     std::shared_ptr<GraphCache> graph_cache,
@@ -132,6 +243,13 @@ private:
 
   bool init();
 
+  void fill_message_info(const Message & msg_data, rmw_message_info_t * message_info);
+
+  rmw_ret_t deserialize_message(
+    const Message & msg_data,
+    void * ros_message,
+    rmw_message_info_t * message_info);
+
   // Internal mutex.
   mutable std::mutex mutex_;
   // The parent node.
@@ -142,8 +260,8 @@ private:
   std::shared_ptr<liveliness::Entity> entity_;
   // A shared session
   std::shared_ptr<zenoh::Session> sess_;
-  // An owned advanced subscriber.
-  std::optional<zenoh::ext::AdvancedSubscriber<void>> sub_;
+  // Plain Subscriber for VOLATILE, AdvancedSubscriber for TRANSIENT_LOCAL.
+  SubVariant sub_;
   // Liveliness token for the subscription.
   std::optional<zenoh::LivelinessToken> token_;
   // Type support fields
@@ -151,16 +269,21 @@ private:
   std::unique_ptr<MessageTypeSupport> type_support_;
   // Subscription options.
   rmw_subscription_options_t sub_options_;
-  std::deque<std::unique_ptr<Message>> message_queue_;
-  // Map GID of a subscription to the sequence number of the message it published.
+  MessageQueue message_queue_;
+  // Inline single-publisher tracker; spills to map only when multiple publishers are seen.
+  bool has_last_pub_{false};
+  size_t last_pub_gid_hash_{0};
+  int64_t last_pub_seq_{0};
   std::unordered_map<size_t, int64_t> last_known_published_msg_;
   // Per-subscriber reception sequence number counter, incremented on every take.
   std::atomic<uint64_t> reception_sn_;
   // Wait set data.
-  std::unordered_set<rmw_wait_set_data_t *> wait_set_data_;
+  WaitSetDataSet wait_set_data_;
   // Callback managers.
   DataCallbackManager data_callback_mgr_;
-  std::shared_ptr<EventsManager> events_mgr_;
+  // Lazily allocated on first rmw_subscription_event_init().
+  mutable std::shared_ptr<EventsManager> events_mgr_;
+  mutable int64_t pending_message_lost_{0};
   // Shutdown flag.
   bool is_shutdown_;
   // Whether the object has ever successfully been initialized.

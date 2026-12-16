@@ -17,6 +17,7 @@
 // https://github.com/ros2/rmw_fastrtps/blob/469624e3d483290d6f88fe4b89ee5feaa7694e61/rmw_fastrtps_cpp/src/type_support_common.hpp
 
 #include <cassert>
+#include <exception>
 #include <functional>
 #include <memory>
 
@@ -29,6 +30,12 @@ namespace rmw_zenoh_cpp
 ///=============================================================================
 TypeSupport::TypeSupport()
 : max_size_bound_(false), is_plain_(false), type_size_(0) {}
+
+TypeSupport::TypeSupport(const message_type_support_callbacks_t * members)
+: max_size_bound_(false), is_plain_(false), type_size_(0)
+{
+  set_members(members);
+}
 
 void TypeSupport::set_name(const char * name)
 {
@@ -86,6 +93,20 @@ size_t TypeSupport::get_estimated_serialized_size(const void * ros_message, cons
 }
 
 ///=============================================================================
+size_t TypeSupport::get_exact_serialized_size(const void * ros_message, const void * impl) const
+{
+  if (!has_data_) {
+    return 5;
+  }
+
+  assert(ros_message);
+  assert(impl);
+
+  auto callbacks = static_cast<const message_type_support_callbacks_t *>(impl);
+  return 4 + callbacks->get_serialized_size(ros_message);
+}
+
+///=============================================================================
 bool TypeSupport::serialize_ros_message(
   const void * ros_message,
   eprosima::fastcdr::Cdr & ser,
@@ -132,9 +153,20 @@ bool TypeSupport::deserialize_ros_message(
     deser >> dump;
     (void)dump;
   } catch (const eprosima::fastcdr::exception::Exception & e) {
+    const char * type_name = topic_data_type_name_.empty() ?
+      (members_ && members_->message_name_ ? members_->message_name_ : "") :
+      get_name();
     RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
       "Fast CDR exception deserializing message of type %s. %s",
-      get_name(), e.what());
+      type_name, e.what());
+    return false;
+  } catch (const std::exception & e) {
+    const char * type_name = topic_data_type_name_.empty() ?
+      (members_ && members_->message_name_ ? members_->message_name_ : "") :
+      get_name();
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "Exception deserializing message of type %s. %s",
+      type_name, e.what());
     return false;
   }
 

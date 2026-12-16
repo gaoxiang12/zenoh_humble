@@ -36,11 +36,7 @@ void GuardCondition::trigger()
   // be called
   has_triggered_ = true;
 
-  for (rmw_wait_set_data_t * wait_set_data : wait_set_data_) {
-    std::lock_guard<std::mutex> wait_set_lock(wait_set_data->condition_mutex);
-    wait_set_data->triggered = true;
-    wait_set_data->condition_variable.notify_one();
-  }
+  wait_set_data_.notify_all();
 }
 
 ///=============================================================================

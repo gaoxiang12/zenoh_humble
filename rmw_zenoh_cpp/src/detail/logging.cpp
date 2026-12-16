@@ -31,7 +31,7 @@ Logger::Logger(RCUTILS_LOG_SEVERITY threshold_level)
 ///=============================================================================
 void Logger::set_log_level(RCUTILS_LOG_SEVERITY new_level)
 {
-  threshold_level_ = new_level;
+  threshold_level_.store(new_level, std::memory_order_relaxed);
 }
 
 void Logger::log_named(
@@ -43,7 +43,7 @@ void Logger::log_named(
   const char * message,
   ...) const
 {
-  if (level >= this->threshold_level_) {
+  if (this->should_log(level)) {
     rcutils_time_point_value_t now;
     rcutils_ret_t ret = rcutils_system_time_now(&now);
     if (ret != RCUTILS_RET_OK) {

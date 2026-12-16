@@ -84,6 +84,11 @@ std::optional<size_t> zenoh_shm_alloc_size();
 ///   - Else value of environemnt variable is returned.
 /// @return The amount of shared memory to be pre-allocated for Zenoh SHM operation
 std::optional<size_t> zenoh_shm_message_size_threshold();
+
+///=============================================================================
+/// Return true when RMW_ZENOH_DISABLE_GRAPH_CACHE is set to "1" or "true",
+/// allowing fixed-topology nodes to skip subscribing to @ros2_lv/<domain>/**.
+bool zenoh_disable_graph_cache();
 }  // namespace rmw_zenoh_cpp
 
 #endif  // DETAIL__ZENOH_CONFIG_HPP_

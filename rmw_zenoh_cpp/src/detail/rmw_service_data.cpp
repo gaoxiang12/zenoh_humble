@@ -18,8 +18,10 @@
 
 #include <array>
 #include <cinttypes>
+#include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -198,7 +200,12 @@ ServiceData::ServiceData(
   response_type_support_(std::move(response_type_support)),
   is_shutdown_(false)
 {
-  // Do nothing.
+  if (rmw_node_ != nullptr && rmw_node_->context != nullptr &&
+    rmw_node_->context->impl != nullptr)
+  {
+    auto * context_impl = static_cast<rmw_context_impl_s *>(rmw_node_->context->impl);
+    buffer_pool_ = context_impl->serialization_buffer_pool();
+  }
 }
 
 ///=============================================================================
@@ -219,7 +226,9 @@ bool ServiceData::liveliness_is_valid() const
 ///=============================================================================
 void ServiceData::add_new_query(std::unique_ptr<ZenohQuery> query)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
+  // Declared before lock so evicted query payload is destroyed outside mutex_.
+  std::unique_ptr<ZenohQuery> evicted;
+  std::unique_lock<std::mutex> lock(mutex_);
   if (is_shutdown_.load(std::memory_order_acquire)) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
@@ -230,7 +239,8 @@ void ServiceData::add_new_query(std::unique_ptr<ZenohQuery> query)
   const rmw_qos_profile_t adapted_qos_profile =
     entity_->topic_info().value().qos_;
   if (adapted_qos_profile.history != RMW_QOS_POLICY_HISTORY_KEEP_ALL &&
-    query_queue_.size() >= adapted_qos_profile.depth)
+    query_queue_.size() >= adapted_qos_profile.depth &&
+    !query_queue_.empty())
   {
     // Log warning if message is discarded due to hitting the queue depth
     RMW_ZENOH_LOG_ERROR_NAMED(
@@ -239,17 +249,15 @@ void ServiceData::add_new_query(std::unique_ptr<ZenohQuery> query)
       "for service '%s'",
       adapted_qos_profile.depth,
       entity_->topic_info().value().name_.c_str());
+    evicted = std::move(query_queue_.front());
     query_queue_.pop_front();
   }
   query_queue_.emplace_back(std::move(query));
 
-  // Since we added new data, trigger user callback and guard condition if they are available
+  // Notify wait sets under mutex_, then trigger user callback without holding mutex_.
+  wait_set_data_.notify_all();
+  lock.unlock();
   data_callback_mgr_.trigger_callback();
-  for (rmw_wait_set_data_t * wait_set_data : wait_set_data_) {
-    std::lock_guard<std::mutex> wait_set_lock(wait_set_data->condition_mutex);
-    wait_set_data->triggered = true;
-    wait_set_data->condition_variable.notify_one();
-  }
 }
 
 ///=============================================================================
@@ -258,15 +266,19 @@ rmw_ret_t ServiceData::take_request(
   void * ros_request,
   bool * taken)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   *taken = false;
 
-  if (is_shutdown_.load(std::memory_order_acquire) || query_queue_.empty()) {
-    // This tells rcl that the check for a new message was done, but no messages have come in yet.
-    return RMW_RET_OK;
+  std::unique_ptr<ZenohQuery> query;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire) || query_queue_.empty()) {
+      // This tells rcl that the check for a new message was done, but no messages have come in yet.
+      return RMW_RET_OK;
+    }
+    query = std::move(query_queue_.front());
+    query_queue_.pop_front();
   }
-  std::unique_ptr<ZenohQuery> query = std::move(query_queue_.front());
-  query_queue_.pop_front();
+
   const zenoh::Query & loaned_query = query->get_query();
 
   // DESERIALIZE MESSAGE ========================================================
@@ -278,17 +290,17 @@ rmw_ret_t ServiceData::take_request(
     return RMW_RET_ERROR;
   }
 
-  auto payload_data = payload.value().get().as_vector();
-
-  if (payload_data.empty()) {
+  std::vector<uint8_t> payload_scratch;
+  const auto [payload_ptr, payload_size] = borrowed_payload_view(
+    payload.value().get(), payload_scratch);
+  if (payload_ptr == nullptr || payload_size == 0) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
       "ServiceData not able to get slice data");
     return RMW_RET_ERROR;
   }
-  // Object that manages the raw buffer
   eprosima::fastcdr::FastBuffer fastbuffer(
-    reinterpret_cast<char *>(const_cast<uint8_t *>(payload_data.data())), payload_data.size());
+    reinterpret_cast<char *>(const_cast<uint8_t *>(payload_ptr)), payload_size);
 
   // Object that serializes the data
   Cdr deser(fastbuffer);
@@ -331,20 +343,20 @@ rmw_ret_t ServiceData::take_request(
 
   // Add this query to the map, so that rmw_send_response can quickly look it up later.
   const size_t hash = rmw_zenoh_cpp::hash_gid(writer_guid);
-  std::unordered_map<size_t, SequenceToQuery>::iterator it = sequence_to_query_map_.find(hash);
-  if (it == sequence_to_query_map_.end()) {
-    SequenceToQuery stq;
-    sequence_to_query_map_.insert(std::make_pair(hash, std::move(stq)));
-    it = sequence_to_query_map_.find(hash);
-  } else {
-    // Client already in the map
-    if (it->second.find(request_header->request_id.sequence_number) != it->second.end()) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return RMW_RET_OK;
+    }
+    auto [it, _] = sequence_to_query_map_.try_emplace(hash);
+    auto [qit, inserted] = it->second.try_emplace(
+      request_header->request_id.sequence_number, std::move(query));
+    (void)qit;
+    if (!inserted) {
       RMW_SET_ERROR_MSG("duplicate sequence number in the map");
       return RMW_RET_ERROR;
     }
   }
-
-  it->second.insert(std::make_pair(request_header->request_id.sequence_number, std::move(query)));
   *taken = true;
 
   return RMW_RET_OK;
@@ -355,7 +367,6 @@ rmw_ret_t ServiceData::send_response(
   rmw_request_id_t * request_id,
   void * ros_response)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (is_shutdown_.load(std::memory_order_acquire)) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
@@ -365,51 +376,64 @@ rmw_ret_t ServiceData::send_response(
   }
 
   std::array<uint8_t, 16> writer_guid;
-  memcpy(writer_guid.data(), request_id->writer_guid, 16);
-
-  // Create the queryable payload
+  std::memcpy(writer_guid.data(), request_id->writer_guid, 16);
   const size_t hash = hash_gid(writer_guid);
-  std::unordered_map<size_t, SequenceToQuery>::iterator it = sequence_to_query_map_.find(hash);
-  if (it == sequence_to_query_map_.end()) {
-    // If there is no data associated with this request, the higher layers of
-    // ROS 2 seem to expect that we just silently return with no work.
-    return RMW_RET_OK;
-  }
-  SequenceToQuery::iterator query_it = it->second.find(request_id->sequence_number);
-  if (query_it == it->second.end()) {
-    // If there is no data associated with this request, the higher layers of
-    // ROS 2 seem to expect that we just silently return with no work.
-    return RMW_RET_OK;
-  }
-  std::unique_ptr<ZenohQuery> query = std::move(query_it->second);
-  it->second.erase(query_it);
-  if (sequence_to_query_map_[hash].size() == 0) {
-    sequence_to_query_map_.erase(hash);
+
+  std::unique_ptr<ZenohQuery> query;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return RMW_RET_OK;
+    }
+    auto it = sequence_to_query_map_.find(hash);
+    if (it == sequence_to_query_map_.end()) {
+      // If there is no data associated with this request, the higher layers of
+      // ROS 2 seem to expect that we just silently return with no work.
+      return RMW_RET_OK;
+    }
+    auto query_it = it->second.find(request_id->sequence_number);
+    if (query_it == it->second.end()) {
+      return RMW_RET_OK;
+    }
+    query = std::move(query_it->second);
+    it->second.erase(query_it);
+    if (it->second.empty()) {
+      sequence_to_query_map_.erase(it);
+    }
   }
 
+  // Serialize and reply outside mutex_.
   rcutils_allocator_t * allocator = &(rmw_node_->context->options.allocator);
-
-  size_t max_data_length = (
+  const size_t max_data_length = (
     response_type_support_->get_estimated_serialized_size(
       ros_response, response_type_support_impl_));
 
-  // Init serialized message byte array
-  char * response_bytes = static_cast<char *>(allocator->allocate(
-      max_data_length,
-      allocator->state));
-  if (!response_bytes) {
-    RMW_SET_ERROR_MSG("failed to allocate response message bytes");
-    return RMW_RET_ERROR;
+  uint8_t * response_bytes = nullptr;
+  std::optional<BufferPool::Buffer> pool_buf;
+  if (buffer_pool_ != nullptr) {
+    pool_buf = buffer_pool_->allocate(max_data_length);
+  }
+  if (pool_buf.has_value() && pool_buf->data != nullptr) {
+    response_bytes = pool_buf->data;
+  } else {
+    response_bytes = static_cast<uint8_t *>(allocator->allocate(
+        max_data_length, allocator->state));
+    if (response_bytes == nullptr) {
+      RMW_SET_ERROR_MSG("failed to allocate response message bytes");
+      return RMW_RET_ERROR;
+    }
   }
   auto free_response_bytes = rcpputils::make_scope_exit(
-    [response_bytes, allocator]() {
+    [response_bytes, allocator, &pool_buf, & buffer_pool = buffer_pool_]() {
+      if (pool_buf.has_value() && pool_buf->data != nullptr && buffer_pool != nullptr) {
+        buffer_pool->deallocate(*pool_buf);
+        return;
+      }
       allocator->deallocate(response_bytes, allocator->state);
     });
 
-  // Object that manages the raw buffer
-  eprosima::fastcdr::FastBuffer fastbuffer(response_bytes, max_data_length);
-
-  // Object that serializes the data
+  eprosima::fastcdr::FastBuffer fastbuffer(
+    reinterpret_cast<char *>(response_bytes), max_data_length);
   rmw_zenoh_cpp::Cdr ser(fastbuffer);
   if (!response_type_support_->serialize_ros_message(
       ros_response,
@@ -418,21 +442,21 @@ rmw_ret_t ServiceData::send_response(
   {
     return RMW_RET_ERROR;
   }
-
-  size_t data_length = ser.get_serialized_data_length();
+  const size_t data_length = ser.get_serialized_data_length();
 
   const zenoh::Query & loaned_query = query->get_query();
   zenoh::Query::ReplyOptions options = zenoh::Query::ReplyOptions::create_default();
-  std::array<uint8_t, 16> writer_gid;
-  memcpy(writer_gid.data(), request_id->writer_guid, 16);
-  int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
+  const int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
   options.attachment = rmw_zenoh_cpp::AttachmentData(
-    request_id->sequence_number, source_timestamp, writer_gid).serialize_to_zbytes();
+    request_id->sequence_number, source_timestamp, writer_guid).serialize_to_zbytes();
 
-  std::vector<uint8_t> raw_bytes(
-    reinterpret_cast<const uint8_t *>(response_bytes),
-    reinterpret_cast<const uint8_t *>(response_bytes) + data_length);
-  zenoh::Bytes payload(std::move(raw_bytes));
+  zenoh::Bytes payload;
+  if (pool_buf.has_value() && pool_buf->data != nullptr) {
+    payload = buffer_pool_->make_zbytes(*pool_buf, data_length);
+  } else {
+    payload = make_zbytes_from_allocator(response_bytes, data_length, allocator);
+  }
+  free_response_bytes.cancel();
 
   zenoh::ZResult result;
   loaned_query.reply(keyexpr_, std::move(payload), std::move(options), &result);
@@ -462,7 +486,7 @@ void ServiceData::set_on_new_request_callback(
   rmw_event_callback_t callback,
   const void * user_data)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
+  // No mutex_ here: data_callback_mgr_ has its own synchronization.
   data_callback_mgr_.set_callback(user_data, std::move(callback));
 }
 

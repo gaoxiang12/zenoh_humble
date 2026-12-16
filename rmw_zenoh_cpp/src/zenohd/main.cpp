@@ -12,30 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#ifdef _WIN32
+#include <windows.h>
 #include <condition_variable>
-#include <cstdio>
 #include <mutex>
+#else
+#include <pthread.h>
+#include <signal.h>
+#endif
+
+#include <cstdio>
+#include <iostream>
 #include <stdexcept>
 
 #include <zenoh.hxx>
 #include <zenoh/api/session.hxx>
-
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <signal.h>
-#endif
 
 #include "../detail/zenoh_config.hpp"
 
 #include "rmw/error_handling.h"
 #include "rcutils/env.h"
 
+#ifdef _WIN32
 static bool running = true;
 static std::mutex run_mutex;
 static std::condition_variable run_cv;
 
-#ifdef _WIN32
 BOOL WINAPI quit(DWORD ctrl_type)
 {
   (void)ctrl_type;
@@ -43,19 +45,25 @@ BOOL WINAPI quit(DWORD ctrl_type)
   run_cv.notify_one();
   return true;
 }
-#else
-void quit(int sig)
-{
-  (void)sig;
-  running = false;
-  run_cv.notify_one();
-}
 #endif
 
 int main(int argc, char ** argv)
 {
   (void)argc;
   (void)argv;
+
+#ifndef _WIN32
+  // Block SIGINT/SIGTERM before starting Zenoh so worker threads inherit the mask,
+  // then handle shutdown synchronously with sigwait() (async-signal-safe).
+  sigset_t sigset;
+  sigemptyset(&sigset);
+  sigaddset(&sigset, SIGINT);
+  sigaddset(&sigset, SIGTERM);
+  if (pthread_sigmask(SIG_BLOCK, &sigset, nullptr) != 0) {
+    std::fprintf(stderr, "Error blocking shutdown signals.\n");
+    return 1;
+  }
+#endif
 
   // Equivalent to rcutils_set_env_overwrite(ZENOH_LOG_ENV_VAR_STR, ZENOH_LOG_WARN_LEVEL_STR, 0)
   // in modern ROS 2.
@@ -93,14 +101,14 @@ int main(int argc, char ** argv)
 
 #ifdef _WIN32
   SetConsoleCtrlHandler(quit, TRUE);
-#else
-  signal(SIGINT, quit);
-  signal(SIGTERM, quit);
-#endif
-
   // Wait until it's time to exit.
   std::unique_lock lock(run_mutex);
   run_cv.wait(lock, [] {return !running;});
+#else
+  // Wait until SIGINT or SIGTERM arrives.
+  int sig = 0;
+  sigwait(&sigset, &sig);
+#endif
 
   return 0;
 }

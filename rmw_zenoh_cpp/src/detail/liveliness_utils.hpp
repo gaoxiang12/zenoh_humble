@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <zenoh.hxx>
@@ -136,7 +137,7 @@ public:
     std::optional<TopicInfo> topic_info = std::nullopt);
 
   /// Make an Entity from a liveliness keyexpr.
-  static EntityPtr make(const std::string & keyexpr);
+  static EntityPtr make(std::string_view keyexpr);
 
   // Get the zenoh session id as a string. This is not unique as entities
   // created within the same session, will have the same ids.
@@ -231,11 +232,11 @@ std::string qos_to_keyexpr(const rmw_qos_profile_t & qos);
 
 ///=============================================================================
 /// Convert a rmw_qos_profile_t from a keyexpr. Return std::nullopt if invalid.
-std::optional<rmw_qos_profile_t> keyexpr_to_qos(const std::string & keyexpr);
+std::optional<rmw_qos_profile_t> keyexpr_to_qos(std::string_view keyexpr);
 }  // namespace liveliness
 
 ///=============================================================================
-size_t hash_gid(const std::array<uint8_t, 16> gid);
+size_t hash_gid(const std::array<uint8_t, 16> & gid);
 }  // namespace rmw_zenoh_cpp
 
 ///=============================================================================

@@ -21,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -309,7 +310,7 @@ void GraphCache::handle_matched_events_for_del(
 
 ///=============================================================================
 void GraphCache::parse_put(
-  const std::string & keyexpr,
+  std::string_view keyexpr,
   bool ignore_from_current_session)
 {
   liveliness::ConstEntityPtr entity = liveliness::Entity::make(keyexpr);
@@ -533,7 +534,7 @@ void GraphCache::remove_topic_map_from_cache(
 
 ///=============================================================================
 void GraphCache::parse_del(
-  const std::string & keyexpr,
+  std::string_view keyexpr,
   bool ignore_from_current_session)
 {
   liveliness::ConstEntityPtr entity = liveliness::Entity::make(keyexpr);
@@ -821,6 +822,7 @@ rmw_ret_t GraphCache::publisher_count_matched_subscriptions(
   const liveliness::TopicInfo & pub_topic_info,
   size_t * subscription_count)
 {
+  std::lock_guard<std::mutex> lock(graph_mutex_);
   // TODO(Yadunund): Replace this logic by returning a number that is tracked once
   // we support matched qos events.
   *subscription_count = 0;
@@ -855,6 +857,7 @@ rmw_ret_t GraphCache::subscription_count_matched_publishers(
   const liveliness::TopicInfo & sub_topic_info,
   size_t * publisher_count)
 {
+  std::lock_guard<std::mutex> lock(graph_mutex_);
   // TODO(Yadunund): Replace this logic by returning a number that is tracked once
   // we support matched qos events.
   *publisher_count = 0;

@@ -26,30 +26,28 @@
 
 #include "rmw/error_handling.h"
 
-namespace
-{
-// RMW Event types that we support in rmw_zenoh.
-static const std::unordered_map<rmw_event_type_t, rmw_zenoh_cpp::rmw_zenoh_event_type_t> event_map{
-  {RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE, rmw_zenoh_cpp::ZENOH_EVENT_REQUESTED_QOS_INCOMPATIBLE},
-  {RMW_EVENT_OFFERED_QOS_INCOMPATIBLE, rmw_zenoh_cpp::ZENOH_EVENT_OFFERED_QOS_INCOMPATIBLE},
-  {RMW_EVENT_MESSAGE_LOST, rmw_zenoh_cpp::ZENOH_EVENT_MESSAGE_LOST},
-  {RMW_EVENT_LIVELINESS_CHANGED, rmw_zenoh_cpp::ZENOH_EVENT_LIVELINESS_CHANGED},
-  {RMW_EVENT_LIVELINESS_LOST, rmw_zenoh_cpp::ZENOH_EVENT_LIVELINESS_LOST},
-  {RMW_EVENT_REQUESTED_DEADLINE_MISSED, rmw_zenoh_cpp::ZENOH_EVENT_REQUESTED_DEADLINE_MISSED},
-  {RMW_EVENT_OFFERED_DEADLINE_MISSED, rmw_zenoh_cpp::ZENOH_EVENT_OFFERED_DEADLINE_MISSED},
-};
-}  // namespace
-
 namespace rmw_zenoh_cpp
 {
 rmw_zenoh_event_type_t zenoh_event_from_rmw_event(rmw_event_type_t rmw_event_type)
 {
-  auto zenoh_event_it = event_map.find(rmw_event_type);
-  if (zenoh_event_it != event_map.end()) {
-    return zenoh_event_it->second;
+  switch (rmw_event_type) {
+    case RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE:
+      return ZENOH_EVENT_REQUESTED_QOS_INCOMPATIBLE;
+    case RMW_EVENT_OFFERED_QOS_INCOMPATIBLE:
+      return ZENOH_EVENT_OFFERED_QOS_INCOMPATIBLE;
+    case RMW_EVENT_MESSAGE_LOST:
+      return ZENOH_EVENT_MESSAGE_LOST;
+    case RMW_EVENT_LIVELINESS_CHANGED:
+      return ZENOH_EVENT_LIVELINESS_CHANGED;
+    case RMW_EVENT_LIVELINESS_LOST:
+      return ZENOH_EVENT_LIVELINESS_LOST;
+    case RMW_EVENT_REQUESTED_DEADLINE_MISSED:
+      return ZENOH_EVENT_REQUESTED_DEADLINE_MISSED;
+    case RMW_EVENT_OFFERED_DEADLINE_MISSED:
+      return ZENOH_EVENT_OFFERED_DEADLINE_MISSED;
+    default:
+      return ZENOH_EVENT_INVALID;
   }
-
-  return ZENOH_EVENT_INVALID;
 }
 
 ///=============================================================================
@@ -71,14 +69,16 @@ void DataCallbackManager::set_callback(
   std::lock_guard<std::mutex> lock_mutex(event_mutex_);
 
   if (callback) {
-    // Push events arrived before setting the the executor callback.
-    if (unread_count_) {
-      callback(user_data, unread_count_);
-      unread_count_ = 0;
-    }
     user_data_ = user_data;
     callback_ = callback;
+    has_callback_.store(true, std::memory_order_seq_cst);
+    // Push events arrived before setting the executor callback.
+    const size_t pending = unread_count_.exchange(0, std::memory_order_seq_cst);
+    if (pending > 0) {
+      callback_(user_data_, pending);
+    }
   } else {
+    has_callback_.store(false, std::memory_order_seq_cst);
     user_data_ = nullptr;
     callback_ = nullptr;
   }
@@ -87,12 +87,28 @@ void DataCallbackManager::set_callback(
 ///=============================================================================
 void DataCallbackManager::trigger_callback()
 {
+  if (!has_callback_.load(std::memory_order_acquire)) {
+    unread_count_.fetch_add(1, std::memory_order_seq_cst);
+    if (!has_callback_.load(std::memory_order_seq_cst)) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock_mutex(event_mutex_);
+    if (callback_ != nullptr) {
+      const size_t pending = unread_count_.exchange(0, std::memory_order_acq_rel);
+      if (pending > 0) {
+        callback_(user_data_, pending);
+      }
+    }
+    return;
+  }
+
   // Trigger the user provided event callback if available.
   std::lock_guard<std::mutex> lock_mutex(event_mutex_);
   if (callback_ != nullptr) {
-    callback_(user_data_, 1);
+    const size_t pending = unread_count_.exchange(0, std::memory_order_acq_rel);
+    callback_(user_data_, pending + 1);
   } else {
-    ++unread_count_;
+    unread_count_.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -250,10 +266,6 @@ void EventsManager::notify_event(rmw_zenoh_event_type_t event_id)
   }
 
   std::lock_guard<std::mutex> lock(event_condition_mutex_);
-  for (rmw_wait_set_data_t * wait_set_data : wait_set_data_[event_id]) {
-    std::lock_guard<std::mutex> wait_set_lock(wait_set_data->condition_mutex);
-    wait_set_data->triggered = true;
-    wait_set_data->condition_variable.notify_one();
-  }
+  wait_set_data_[event_id].notify_all();
 }
 }  // namespace rmw_zenoh_cpp

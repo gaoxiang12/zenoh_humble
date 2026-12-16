@@ -17,13 +17,18 @@
 #include <fastcdr/FastBuffer.h>
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "attachment_helpers.hpp"
 #include "cdr.hpp"
@@ -136,12 +141,14 @@ SubscriptionData::SubscriptionData(
   type_support_impl_(type_support_impl),
   type_support_(std::move(type_support)),
   sub_options_(std::move(sub_options)),
+  message_queue_(
+    entity_->topic_info()->qos_.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL,
+    entity_->topic_info()->qos_.depth),
   last_known_published_msg_({}),
   reception_sn_(0),
   is_shutdown_(false),
   initialized_(false)
 {
-  events_mgr_ = std::make_shared<EventsManager>();
 }
 
 ///=============================================================================
@@ -160,30 +167,6 @@ bool SubscriptionData::init()
 
   sess_ = context_impl->session();
 
-  using AdvancedSubscriberOptions = zenoh::ext::SessionExt::AdvancedSubscriberOptions;
-  using RecoveryOptions = AdvancedSubscriberOptions::RecoveryOptions;
-  auto adv_sub_opts = AdvancedSubscriberOptions::create_default();
-
-  // Instantiate the subscription with suitable options depending on the
-  // adapted_qos_profile.
-  if (entity_->topic_info()->qos_.durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL) {
-    // Allow this subscriber to be detected through liveliness.
-    adv_sub_opts.subscriber_detection = true;
-    adv_sub_opts.query_timeout_ms = std::numeric_limits<uint64_t>::max();
-    // History can only be retransmitted by Publishers that enable caching.
-    adv_sub_opts.history = AdvancedSubscriberOptions::HistoryOptions::create_default();
-    // Enable detection of late joiner publishers and query for their historical data.
-    adv_sub_opts.history->detect_late_publishers = true;
-    adv_sub_opts.history->max_samples = entity_->topic_info()->qos_.depth;
-    if (entity_->topic_info()->qos_.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE) {
-      // Activate recovery of lost samples.
-      // This requires the Publisher to have sample_miss_detection configured,
-      // which is the case for a RELIABLE + TRANSIENT_LOCAL Publisher.
-      adv_sub_opts.recovery = AdvancedSubscriberOptions::RecoveryOptions{};
-      adv_sub_opts.recovery->last_sample_miss_detection = RecoveryOptions::Heartbeat{};
-    }
-  }
-
   std::weak_ptr<SubscriptionData> data_wp = shared_from_this();
   auto on_sample = [data_wp](const zenoh::Sample & sample) {
       auto sub_data = data_wp.lock();
@@ -200,25 +183,68 @@ bool SubscriptionData::init()
         RMW_ZENOH_LOG_ERROR_NAMED(
           "rmw_zenoh_cpp",
           "Unable to obtain attachment for topic '%s'",
-          std::string(sample.get_keyexpr().as_string_view()).c_str())
+          std::string(sample.get_keyexpr().as_string_view()).c_str());
         return;
       }
       auto attachment_value = attachment.value();
 
       AttachmentData attachment_data(attachment_value);
       sub_data->add_new_message(
-        std::make_unique<SubscriptionData::Message>(
+        SubscriptionData::Message(
           sample.get_payload(),
           get_system_time_in_ns(),
           std::move(attachment_data)),
-        std::string(sample.get_keyexpr().as_string_view()));
+        sample.get_keyexpr().as_string_view());
     };
-  sub_ = context_impl->session()->ext().declare_advanced_subscriber(
-    sub_ke,
-    std::move(on_sample),
-    zenoh::closures::none,
-    std::move(adv_sub_opts),
-    &result);
+
+  auto base_sub_opts = zenoh::Session::SubscriberOptions::create_default();
+  if (sub_options_.ignore_local_publications) {
+#if defined(ZENOHCXX_ZENOHC) || Z_FEATURE_LOCAL_SUBSCRIBER == 1
+    base_sub_opts.allowed_origin = Z_LOCALITY_REMOTE;
+#endif
+  }
+
+  const auto & qos = entity_->topic_info()->qos_;
+  if (qos.durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL) {
+    using AdvancedSubscriberOptions = zenoh::ext::SessionExt::AdvancedSubscriberOptions;
+    using RecoveryOptions = AdvancedSubscriberOptions::RecoveryOptions;
+    auto adv_sub_opts = AdvancedSubscriberOptions::create_default();
+    adv_sub_opts.subscriber_options = base_sub_opts;
+    // Allow this subscriber to be detected through liveliness.
+    adv_sub_opts.subscriber_detection = true;
+    adv_sub_opts.query_timeout_ms = std::numeric_limits<uint64_t>::max();
+    // History can only be retransmitted by Publishers that enable caching.
+    adv_sub_opts.history = AdvancedSubscriberOptions::HistoryOptions::create_default();
+    // Enable detection of late joiner publishers and query for their historical data.
+    adv_sub_opts.history->detect_late_publishers = true;
+    adv_sub_opts.history->max_samples = qos.depth;
+    if (qos.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE) {
+      // Activate recovery of lost samples.
+      // This requires the Publisher to have sample_miss_detection configured,
+      // which is the case for a RELIABLE + TRANSIENT_LOCAL Publisher.
+      adv_sub_opts.recovery = AdvancedSubscriberOptions::RecoveryOptions{};
+      adv_sub_opts.recovery->last_sample_miss_detection = RecoveryOptions::Heartbeat{};
+    }
+    auto adv_sub = context_impl->session()->ext().declare_advanced_subscriber(
+      sub_ke,
+      std::move(on_sample),
+      zenoh::closures::none,
+      std::move(adv_sub_opts),
+      &result);
+    if (result == Z_OK) {
+      sub_.emplace<zenoh::ext::AdvancedSubscriber<void>>(std::move(adv_sub));
+    }
+  } else {
+    auto plain_sub = context_impl->session()->declare_subscriber(
+      sub_ke,
+      std::move(on_sample),
+      zenoh::closures::none,
+      std::move(base_sub_opts),
+      &result);
+    if (result == Z_OK) {
+      sub_.emplace<zenoh::Subscriber<void>>(std::move(plain_sub));
+    }
+  }
   if (result != Z_OK) {
     RMW_SET_ERROR_MSG("unable to create zenoh subscription");
     return false;
@@ -267,6 +293,16 @@ bool SubscriptionData::liveliness_is_valid() const
 ///=============================================================================
 std::shared_ptr<EventsManager> SubscriptionData::events_mgr() const
 {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (events_mgr_ == nullptr) {
+    events_mgr_ = std::make_shared<EventsManager>();
+    if (pending_message_lost_ > 0) {
+      const int32_t clamped = static_cast<int32_t>(std::min<int64_t>(
+          pending_message_lost_, std::numeric_limits<int32_t>::max()));
+      events_mgr_->update_event_status(ZENOH_EVENT_MESSAGE_LOST, clamped);
+      pending_message_lost_ = 0;
+    }
+  }
   return events_mgr_;
 }
 
@@ -287,7 +323,9 @@ SubscriptionData::~SubscriptionData()
 rmw_ret_t SubscriptionData::shutdown()
 {
   rmw_ret_t ret = RMW_RET_OK;
-  std::optional<zenoh::ext::AdvancedSubscriber<void>> sub;
+  std::shared_ptr<zenoh::Session> sess;
+  SubVariant sub;
+  std::optional<zenoh::LivelinessToken> token;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (is_shutdown_ || !initialized_) {
@@ -295,26 +333,40 @@ rmw_ret_t SubscriptionData::shutdown()
     }
     is_shutdown_ = true;
     initialized_ = false;
+    token = std::move(token_);
+    token_.reset();
     sub = std::move(sub_);
-    sub_.reset();
+    sub_.emplace<std::monostate>();
+    sess = std::move(sess_);
   }
 
   // Remove any event callbacks registered to this subscription.
   graph_cache_->remove_qos_event_callbacks(entity_->gid_hash());
 
   // Unregister this subscription from the ROS graph.
-  zenoh::ZResult result;
-  std::move(token_).value().undeclare(&result);
-  if (result != Z_OK) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "Unable to undeclare the liveliness token for topic '%s'",
-      entity_->topic_info().value().name_.c_str());
-    ret = RMW_RET_ERROR;
+  zenoh::ZResult result = Z_OK;
+  if (token.has_value()) {
+    std::move(token).value().undeclare(&result);
+    if (result != Z_OK) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Unable to undeclare the liveliness token for topic '%s'",
+        entity_->topic_info().value().name_.c_str());
+      ret = RMW_RET_ERROR;
+    }
   }
 
-  if (sub.has_value()) {
-    std::move(sub.value()).undeclare(&result);
+  if (auto * plain_sub = std::get_if<zenoh::Subscriber<void>>(&sub)) {
+    std::move(*plain_sub).undeclare(&result);
+    if (result != Z_OK) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Unable to undeclare the subscriber for topic '%s'",
+        entity_->topic_info().value().name_.c_str());
+      ret = RMW_RET_ERROR;
+    }
+  } else if (auto * adv_sub = std::get_if<zenoh::ext::AdvancedSubscriber<void>>(&sub)) {
+    std::move(*adv_sub).undeclare(&result);
     if (result != Z_OK) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",
@@ -324,7 +376,6 @@ rmw_ret_t SubscriptionData::shutdown()
     }
   }
 
-  sess_.reset();
   return ret;
 }
 
@@ -359,35 +410,42 @@ bool SubscriptionData::detach_condition_and_queue_is_empty(rmw_wait_set_data_t *
 }
 
 ///=============================================================================
-rmw_ret_t SubscriptionData::take_one_message(
-  void * ros_message,
-  rmw_message_info_t * message_info,
-  bool * taken)
+void SubscriptionData::fill_message_info(
+  const Message & msg_data,
+  rmw_message_info_t * message_info)
 {
-  *taken = false;
-
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (is_shutdown_ || message_queue_.empty()) {
-    // This tells rcl that the check for a new message was done, but no messages have come in yet.
-    return RMW_RET_OK;
+  if (message_info == nullptr) {
+    return;
   }
-  std::unique_ptr<Message> msg_data = std::move(message_queue_.front());
-  message_queue_.pop_front();
+  message_info->source_timestamp = msg_data.attachment.source_timestamp();
+  message_info->received_timestamp = msg_data.recv_timestamp;
+  message_info->publication_sequence_number = msg_data.attachment.sequence_number();
+  message_info->reception_sequence_number =
+    reception_sn_.fetch_add(1, std::memory_order_relaxed);
+  message_info->publisher_gid.implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
+  std::memcpy(
+    message_info->publisher_gid.data,
+    msg_data.attachment.copy_gid().data(),
+    16);
+  message_info->from_intra_process = false;
+}
 
-  auto & payload_data = msg_data->payload;
-
-  if (payload_data.empty()) {
+///=============================================================================
+rmw_ret_t SubscriptionData::deserialize_message(
+  const Message & msg_data,
+  void * ros_message,
+  rmw_message_info_t * message_info)
+{
+  const auto [payload_ptr, payload_size] = msg_data.payload.data_and_size();
+  if (payload_ptr == nullptr || payload_size == 0) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
       "SubscriptionData not able to get slice data");
     return RMW_RET_ERROR;
   }
-  // Object that manages the raw buffer
   eprosima::fastcdr::FastBuffer fastbuffer(
-    reinterpret_cast<char *>(const_cast<uint8_t *>(payload_data.data())),
-    payload_data.size());
-
-  // Object that serializes the data
+    reinterpret_cast<char *>(const_cast<uint8_t *>(payload_ptr)),
+    payload_size);
   rmw_zenoh_cpp::Cdr deser(fastbuffer);
   if (!type_support_->deserialize_ros_message(
       deser.get_cdr(),
@@ -397,23 +455,89 @@ rmw_ret_t SubscriptionData::take_one_message(
     RMW_SET_ERROR_MSG("could not deserialize ROS message");
     return RMW_RET_ERROR;
   }
-
-  if (message_info != nullptr) {
-    message_info->source_timestamp = msg_data->attachment.source_timestamp();
-    message_info->received_timestamp = msg_data->recv_timestamp;
-    message_info->publication_sequence_number = msg_data->attachment.sequence_number();
-    message_info->reception_sequence_number =
-      reception_sn_.fetch_add(1, std::memory_order_relaxed);
-    message_info->publisher_gid.implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
-    memcpy(
-      message_info->publisher_gid.data,
-      msg_data->attachment.copy_gid().data(),
-      16);
-    message_info->from_intra_process = false;
-  }
-  *taken = true;
-
+  fill_message_info(msg_data, message_info);
   return RMW_RET_OK;
+}
+
+///=============================================================================
+rmw_ret_t SubscriptionData::take_one_message(
+  void * ros_message,
+  rmw_message_info_t * message_info,
+  bool * taken)
+{
+  *taken = false;
+
+  std::optional<Message> msg_data;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_ || message_queue_.empty()) {
+      // This tells rcl that the check for a new message was done, but no messages have come in yet.
+      return RMW_RET_OK;
+    }
+    msg_data.emplace(message_queue_.pop_front());
+  }
+
+  // Deserialize and destroy msg_data (releasing payload/SHM) outside mutex_.
+  rmw_ret_t ret = deserialize_message(*msg_data, ros_message, message_info);
+  if (ret == RMW_RET_OK) {
+    *taken = true;
+  }
+  return ret;
+}
+
+///=============================================================================
+rmw_ret_t SubscriptionData::take_sequence(
+  size_t count,
+  rmw_message_sequence_t * message_sequence,
+  rmw_message_info_sequence_t * message_info_sequence,
+  size_t * taken)
+{
+  *taken = 0;
+
+  constexpr size_t kInlineBatch = 32;
+  std::array<std::optional<Message>, kInlineBatch> inline_batch;
+  std::vector<Message> heap_batch;
+  size_t to_take = 0;
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_ || message_queue_.empty()) {
+      return RMW_RET_OK;
+    }
+    to_take = std::min(count, message_queue_.size());
+    if (to_take <= kInlineBatch) {
+      for (size_t i = 0; i < to_take; ++i) {
+        inline_batch[i].emplace(message_queue_.pop_front());
+      }
+    } else {
+      heap_batch.reserve(to_take);
+      for (size_t i = 0; i < to_take; ++i) {
+        heap_batch.emplace_back(message_queue_.pop_front());
+      }
+    }
+  }
+
+  rmw_ret_t ret = RMW_RET_OK;
+  const bool use_inline = (to_take <= kInlineBatch);
+  for (size_t i = 0; i < to_take; ++i) {
+    const Message & msg = use_inline ? *inline_batch[i] : heap_batch[i];
+    ret = deserialize_message(msg, message_sequence->data[i], &message_info_sequence->data[i]);
+    if (ret != RMW_RET_OK) {
+      // Re-queue remaining unconsumed messages so failure semantics match per-message take.
+      if (i + 1 < to_take) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!is_shutdown_) {
+          for (size_t j = to_take; j-- > i + 1; ) {
+            message_queue_.push_front_if_room(
+              use_inline ? std::move(*inline_batch[j]) : std::move(heap_batch[j]));
+          }
+        }
+      }
+      break;
+    }
+    ++(*taken);
+  }
+  return ret;
 }
 
 ///=============================================================================
@@ -424,114 +548,113 @@ rmw_ret_t SubscriptionData::take_serialized_message(
 {
   *taken = false;
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (is_shutdown_ || message_queue_.empty()) {
-    // This tells rcl that the check for a new message was done, but no messages have come in yet.
-    return RMW_RET_OK;
+  std::optional<Message> msg_data;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_ || message_queue_.empty()) {
+      // This tells rcl that the check for a new message was done, but no messages have come in yet.
+      return RMW_RET_OK;
+    }
+    msg_data.emplace(message_queue_.pop_front());
   }
-  std::unique_ptr<Message> msg_data = std::move(message_queue_.front());
-  message_queue_.pop_front();
 
-  auto & payload_data = msg_data->payload;
-
-  if (payload_data.empty()) {
+  const size_t payload_size = msg_data->payload.size();
+  if (payload_size == 0) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
       "SubscriptionData not able to get slice data");
     return RMW_RET_ERROR;
   }
-  if (serialized_message->buffer_capacity < payload_data.size()) {
-    rmw_ret_t ret =
-      rmw_serialized_message_resize(serialized_message, payload_data.size());
+  if (serialized_message->buffer_capacity < payload_size) {
+    rmw_ret_t ret = rmw_serialized_message_resize(serialized_message, payload_size);
     if (ret != RMW_RET_OK) {
       return ret;  // Error message already set
     }
   }
-  serialized_message->buffer_length = payload_data.size();
-  memcpy(
-    serialized_message->buffer,
-    reinterpret_cast<char *>(const_cast<uint8_t *>(payload_data.data())),
-    payload_data.size());
+  serialized_message->buffer_length = payload_size;
+  msg_data->payload.copy_to(serialized_message->buffer, payload_size);
 
   *taken = true;
-
-  if (message_info != nullptr) {
-    message_info->source_timestamp = msg_data->attachment.source_timestamp();
-    message_info->received_timestamp = msg_data->recv_timestamp;
-    message_info->publication_sequence_number = msg_data->attachment.sequence_number();
-    message_info->reception_sequence_number =
-      reception_sn_.fetch_add(1, std::memory_order_relaxed);
-    message_info->publisher_gid.implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
-    memcpy(
-      message_info->publisher_gid.data,
-      msg_data->attachment.copy_gid().data(),
-      16);
-    message_info->from_intra_process = false;
-  }
-
+  fill_message_info(*msg_data, message_info);
   return RMW_RET_OK;
 }
 
 ///=============================================================================
 void SubscriptionData::add_new_message(
-  std::unique_ptr<SubscriptionData::Message> msg, const std::string & topic_name)
+  SubscriptionData::Message && msg, std::string_view topic_name)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
+  // Declared before lock so evicted payload/SHM is destroyed after mutex_ is released.
+  std::optional<Message> evicted;
+  std::shared_ptr<EventsManager> events_mgr_to_notify;
+  int32_t lost_to_notify = 0;
+
+  std::unique_lock<std::mutex> lock(mutex_);
   if (is_shutdown_) {
     return;
   }
-  const rmw_qos_profile_t adapted_qos_profile = entity_->topic_info().value().qos_;
-  if (adapted_qos_profile.history != RMW_QOS_POLICY_HISTORY_KEEP_ALL &&
-    message_queue_.size() >= adapted_qos_profile.depth)
-  {
-    // Log warning if message is discarded due to hitting the queue depth
-    RMW_ZENOH_LOG_DEBUG_NAMED(
-      "rmw_zenoh_cpp",
-      "Message queue depth of %ld reached, discarding oldest message "
-      "for subscription for %s",
-      adapted_qos_profile.depth,
-      topic_name.c_str());
-
-    // If the adapted_qos_profile.depth is 0, the std::move command below will result
-    // in UB and the z_drop will segfault. We explicitly set the depth to a minimum of 1
-    // in rmw_create_subscription() but to be safe, we only attempt to discard from the
-    // queue if it is non-empty.
-    if (!message_queue_.empty()) {
-      std::unique_ptr<Message> old = std::move(message_queue_.front());
-      message_queue_.pop_front();
-    }
-  }
 
   // Check for messages lost if the new sequence number is not monotonically increasing.
-  const size_t gid_hash = hash_gid(msg->attachment.copy_gid());
-  auto last_known_pub_it = last_known_published_msg_.find(gid_hash);
-  if (last_known_pub_it != last_known_published_msg_.end()) {
-    const int64_t seq_increment = std::abs(
-      msg->attachment.sequence_number() -
-      last_known_pub_it->second);
+  const int64_t seq_num = msg.attachment.sequence_number();
+  const size_t gid_hash = hash_gid(msg.attachment.copy_gid());
+  bool has_prev = false;
+  int64_t prev_seq = 0;
+  if (last_known_published_msg_.empty()) {
+    if (!has_last_pub_) {
+      has_last_pub_ = true;
+      last_pub_gid_hash_ = gid_hash;
+      last_pub_seq_ = seq_num;
+    } else if (last_pub_gid_hash_ == gid_hash) {
+      has_prev = true;
+      prev_seq = last_pub_seq_;
+      last_pub_seq_ = seq_num;
+    } else {
+      last_known_published_msg_.emplace(last_pub_gid_hash_, last_pub_seq_);
+      last_known_published_msg_.emplace(gid_hash, seq_num);
+    }
+  } else {
+    auto [it, inserted] = last_known_published_msg_.emplace(gid_hash, seq_num);
+    if (!inserted) {
+      has_prev = true;
+      prev_seq = it->second;
+      it->second = seq_num;
+    }
+  }
+  if (has_prev) {
+    const int64_t seq_increment = std::abs(seq_num - prev_seq);
     if (seq_increment > 1) {
-      int32_t num_msg_lost =
+      const int32_t num_msg_lost =
         static_cast<int32_t>(std::clamp(
           seq_increment - 1,
           static_cast<int64_t>(std::numeric_limits<int32_t>::min()),
           static_cast<int64_t>(std::numeric_limits<int32_t>::max())));
-      events_mgr_->update_event_status(
-        ZENOH_EVENT_MESSAGE_LOST,
-        std::move(num_msg_lost));
+      if (events_mgr_ != nullptr) {
+        events_mgr_to_notify = events_mgr_;
+        lost_to_notify = num_msg_lost;
+      } else if (pending_message_lost_ <= std::numeric_limits<int64_t>::max() - num_msg_lost) {
+        pending_message_lost_ += num_msg_lost;
+      }
     }
   }
-  // Always update the last known sequence number for the publisher.
-  last_known_published_msg_[gid_hash] = msg->attachment.sequence_number();
 
-  message_queue_.emplace_back(std::move(msg));
-
-  // Since we added new data, trigger user callback and guard condition if they are available
-  data_callback_mgr_.trigger_callback();
-  for (rmw_wait_set_data_t * wait_set_data : wait_set_data_) {
-    std::lock_guard<std::mutex> wait_set_lock(wait_set_data->condition_mutex);
-    wait_set_data->triggered = true;
-    wait_set_data->condition_variable.notify_one();
+  if (message_queue_.push_back(std::move(msg), evicted)) {
+    RMW_ZENOH_LOG_DEBUG_NAMED(
+      "rmw_zenoh_cpp",
+      "Message queue depth of %zu reached, discarding oldest message "
+      "for subscription for %.*s",
+      message_queue_.max_depth(),
+      static_cast<int>(topic_name.size()),
+      topic_name.data());
   }
+
+  // Notify wait sets under mutex_, then invoke event/user callbacks and drop evicted
+  // payload outside mutex_.
+  wait_set_data_.notify_all();
+  lock.unlock();
+
+  if (events_mgr_to_notify != nullptr) {
+    events_mgr_to_notify->update_event_status(ZENOH_EVENT_MESSAGE_LOST, lost_to_notify);
+  }
+  data_callback_mgr_.trigger_callback();
 }
 
 //==============================================================================
@@ -539,7 +662,7 @@ void SubscriptionData::set_on_new_message_callback(
   rmw_event_callback_t callback,
   const void * user_data)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
+  // No mutex_ here: data_callback_mgr_ has its own synchronization.
   data_callback_mgr_.set_callback(user_data, std::move(callback));
 }
 

@@ -15,11 +15,11 @@
 #ifndef DETAIL__EVENT_HPP_
 #define DETAIL__EVENT_HPP_
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_set>
 
 #include "rmw/event.h"
 #include "rmw/event_callback_type.h"
@@ -94,8 +94,10 @@ private:
   rmw_event_callback_t callback_ {nullptr};
   /// User data that should be passed to the user callback.
   const void * user_data_ {nullptr};
+  /// Fast-path flag indicating whether callback_ is non-null.
+  std::atomic<bool> has_callback_ {false};
   /// number of trigger requests made before the callback was set.
-  size_t unread_count_ {0};
+  std::atomic<size_t> unread_count_ {0};
 };
 
 /// A class to manage QoS related events.
@@ -146,7 +148,7 @@ private:
   /// Mutex to lock for event_condition.
   mutable std::mutex event_condition_mutex_;
   /// Condition variable to attach for event notifications.
-  std::unordered_set<rmw_wait_set_data_t *> wait_set_data_[ZENOH_EVENT_ID_MAX + 1];
+  WaitSetDataSet wait_set_data_[ZENOH_EVENT_ID_MAX + 1];
 
   rmw_event_callback_t event_callback_[ZENOH_EVENT_ID_MAX + 1] {nullptr};
   const void * event_data_[ZENOH_EVENT_ID_MAX + 1] {nullptr};

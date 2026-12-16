@@ -15,8 +15,10 @@
 #ifndef DETAIL__RMW_WAIT_SET_DATA_HPP_
 #define DETAIL__RMW_WAIT_SET_DATA_HPP_
 
+#include <algorithm>
 #include <condition_variable>
 #include <mutex>
+#include <vector>
 
 #include "rmw/rmw.h"
 
@@ -54,6 +56,73 @@ struct rmw_wait_set_data_t
   bool triggered{false};
 
   rmw_context_t * context;
+};
+
+// Small-buffer-optimized set of attached wait sets.
+// Avoids heap allocations in the common 0- or 1-wait-set case.
+class WaitSetDataSet
+{
+public:
+  void insert(rmw_wait_set_data_t * ws)
+  {
+    if (ws == nullptr || primary_ == ws) {
+      return;
+    }
+    if (primary_ == nullptr) {
+      primary_ = ws;
+      return;
+    }
+    if (std::find(overflow_.begin(), overflow_.end(), ws) == overflow_.end()) {
+      overflow_.push_back(ws);
+    }
+  }
+
+  void erase(rmw_wait_set_data_t * ws)
+  {
+    if (primary_ == ws) {
+      if (!overflow_.empty()) {
+        primary_ = overflow_.back();
+        overflow_.pop_back();
+      } else {
+        primary_ = nullptr;
+      }
+      return;
+    }
+    if (overflow_.empty()) {
+      return;
+    }
+    auto it = std::find(overflow_.begin(), overflow_.end(), ws);
+    if (it != overflow_.end()) {
+      *it = overflow_.back();
+      overflow_.pop_back();
+    }
+  }
+
+  // Caller must hold the owning entity's mutex so each attached wait set
+  // outlives the notify_one() call (detach acquires the same mutex).
+  void notify_all() const
+  {
+    if (primary_ == nullptr) {
+      return;
+    }
+    notify_one_ws(primary_);
+    for (rmw_wait_set_data_t * ws : overflow_) {
+      notify_one_ws(ws);
+    }
+  }
+
+private:
+  static void notify_one_ws(rmw_wait_set_data_t * ws)
+  {
+    {
+      std::lock_guard<std::mutex> wait_set_lock(ws->condition_mutex);
+      ws->triggered = true;
+    }
+    ws->condition_variable.notify_one();
+  }
+
+  rmw_wait_set_data_t * primary_{nullptr};
+  std::vector<rmw_wait_set_data_t *> overflow_;
 };
 }  // namespace rmw_zenoh_cpp
 

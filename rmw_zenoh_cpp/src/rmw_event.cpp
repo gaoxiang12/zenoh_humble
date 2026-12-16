@@ -44,15 +44,8 @@ rmw_publisher_event_init(
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher->implementation_identifier, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher->data, RMW_RET_INVALID_ARGUMENT);
-  rmw_node_t * node =
-    static_cast<rmw_node_t *>(publisher->data);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
-  rmw_context_impl_s * context_impl =
-    static_cast<rmw_context_impl_s *>(node->context->impl);
-  RMW_CHECK_ARGUMENT_FOR_NULL(context_impl, RMW_RET_INVALID_ARGUMENT);
-  auto node_data = context_impl->get_node_data(node);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node_data, RMW_RET_INVALID_ARGUMENT);
-  auto pub_data = node_data->get_pub_data(publisher);
+  rmw_zenoh_cpp::PublisherData * pub_data =
+    static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
   RMW_CHECK_ARGUMENT_FOR_NULL(pub_data, RMW_RET_INVALID_ARGUMENT);
   if (publisher->implementation_identifier != rmw_zenoh_cpp::rmw_zenoh_identifier) {
     RMW_SET_ERROR_MSG("Publisher implementation identifier not from this implementation");
@@ -67,24 +60,28 @@ rmw_publisher_event_init(
     return RMW_RET_UNSUPPORTED;
   }
 
+  // Deadline and liveliness are not yet implemented in Zenoh; signal UNSUPPORTED so that
+  // callers (e.g. rcl tests) that guard on the init return value skip gracefully without
+  // lazily allocating an EventsManager.
+  if (zenoh_event_type == rmw_zenoh_cpp::ZENOH_EVENT_LIVELINESS_LOST ||
+    zenoh_event_type == rmw_zenoh_cpp::ZENOH_EVENT_OFFERED_DEADLINE_MISSED)
+  {
+    rmw_event->implementation_identifier = publisher->implementation_identifier;
+    rmw_event->data = nullptr;
+    rmw_event->event_type = event_type;
+    RMW_SET_ERROR_MSG("deadline and liveliness events are not yet implemented in rmw_zenoh_cpp");
+    return RMW_RET_UNSUPPORTED;
+  }
+
   rmw_event->implementation_identifier = publisher->implementation_identifier;
   // TODO(Yadunund): This assumes that publishers outlive their events
   // which is the behavior in rcl/rclcpp.
   rmw_event->data = pub_data->events_mgr().get();
   rmw_event->event_type = event_type;
 
-  // Deadline and liveliness are not yet implemented in Zenoh; signal UNSUPPORTED so that
-  // callers (e.g. rcl tests) that guard on the init return value skip gracefully.
-  if (zenoh_event_type == rmw_zenoh_cpp::ZENOH_EVENT_LIVELINESS_LOST ||
-    zenoh_event_type == rmw_zenoh_cpp::ZENOH_EVENT_OFFERED_DEADLINE_MISSED)
-  {
-    RMW_SET_ERROR_MSG("deadline and liveliness events are not yet implemented in rmw_zenoh_cpp");
-    return RMW_RET_UNSUPPORTED;
-  }
-
   // Register the event with graph cache.
-  std::weak_ptr<rmw_zenoh_cpp::PublisherData> data_wp = pub_data;
-  context_impl->graph_cache()->set_qos_event_callback(
+  std::weak_ptr<rmw_zenoh_cpp::PublisherData> data_wp = pub_data->weak_from_this();
+  pub_data->graph_cache()->set_qos_event_callback(
     pub_data->gid_hash(),
     zenoh_event_type,
     [data_wp,

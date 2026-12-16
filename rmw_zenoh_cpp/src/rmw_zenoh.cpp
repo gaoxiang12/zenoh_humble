@@ -438,9 +438,9 @@ rmw_create_publisher(
     return nullptr;
   }
 
-  // Store type erased node in rmw_publisher->data so that the
-  // PublisherData can be safely accessed.
-  rmw_publisher->data = reinterpret_cast<void *>(const_cast<rmw_node_t *>(node));
+  // Store PublisherData directly (matching subscription/client/service) to avoid
+  // per-publish context and node map lookups and mutex acquisitions.
+  rmw_publisher->data = static_cast<void *>(node_data->get_pub_data(rmw_publisher).get());
   rmw_publisher->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
   rmw_publisher->options = *publisher_options;
   rmw_publisher->can_loan_messages = false;
@@ -550,27 +550,12 @@ rmw_publish(
   RMW_CHECK_FOR_NULL_WITH_MSG(
     ros_message, "ros message handle is null",
     return RMW_RET_INVALID_ARGUMENT);
-  rmw_node_t * rmw_node = static_cast<rmw_node_t *>(publisher->data);
+  auto * pub_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
   RMW_CHECK_FOR_NULL_WITH_MSG(
-    rmw_node, "publisher_data is null",
+    pub_data, "publisher_data is null",
     return RMW_RET_INVALID_ARGUMENT);
-  rmw_context_impl_s * context_impl = static_cast<rmw_context_impl_s *>(rmw_node->context->impl);
-  RMW_CHECK_FOR_NULL_WITH_MSG(
-    context_impl, "context_impl is null",
-    return RMW_RET_INVALID_ARGUMENT);
-  auto node_data = context_impl->get_node_data(rmw_node);
-  if (node_data == nullptr) {
-    return RMW_RET_INVALID_ARGUMENT;
-  }
-  auto pub_data = node_data->get_pub_data(publisher);
-  if (pub_data == nullptr) {
-    return RMW_RET_INVALID_ARGUMENT;
-  }
 
-  return pub_data->publish(
-    ros_message,
-    context_impl->shm().get()
-  );
+  return pub_data->publish(ros_message, pub_data->shm());
 }
 
 //==============================================================================
@@ -602,18 +587,10 @@ rmw_publisher_count_matched_subscriptions(
     rmw_zenoh_cpp::rmw_zenoh_identifier,
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription_count, RMW_RET_INVALID_ARGUMENT);
-  rmw_node_t * node =
-    static_cast<rmw_node_t *>(publisher->data);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
-  rmw_context_impl_s * context_impl =
-    static_cast<rmw_context_impl_s *>(node->context->impl);
-  RMW_CHECK_ARGUMENT_FOR_NULL(context_impl, RMW_RET_INVALID_ARGUMENT);
-  auto node_data = context_impl->get_node_data(node);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node_data, RMW_RET_INVALID_ARGUMENT);
-  auto pub_data = node_data->get_pub_data(publisher);
+  auto * pub_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
   RMW_CHECK_ARGUMENT_FOR_NULL(pub_data, RMW_RET_INVALID_ARGUMENT);
 
-  return context_impl->graph_cache()->publisher_count_matched_subscriptions(
+  return pub_data->graph_cache()->publisher_count_matched_subscriptions(
     pub_data->topic_info(), subscription_count);
 }
 
@@ -631,15 +608,7 @@ rmw_publisher_get_actual_qos(
     rmw_zenoh_cpp::rmw_zenoh_identifier,
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   RMW_CHECK_ARGUMENT_FOR_NULL(qos, RMW_RET_INVALID_ARGUMENT);
-  rmw_node_t * node =
-    static_cast<rmw_node_t *>(publisher->data);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
-  rmw_context_impl_s * context_impl =
-    static_cast<rmw_context_impl_s *>(node->context->impl);
-  RMW_CHECK_ARGUMENT_FOR_NULL(context_impl, RMW_RET_INVALID_ARGUMENT);
-  auto node_data = context_impl->get_node_data(node);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node_data, RMW_RET_INVALID_ARGUMENT);
-  auto pub_data = node_data->get_pub_data(publisher);
+  auto * pub_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
   RMW_CHECK_ARGUMENT_FOR_NULL(pub_data, RMW_RET_INVALID_ARGUMENT);
 
   *qos = pub_data->topic_info().qos_;
@@ -664,21 +633,12 @@ rmw_publish_serialized_message(
   RMW_CHECK_FOR_NULL_WITH_MSG(
     serialized_message, "serialized message handle is null",
     return RMW_RET_INVALID_ARGUMENT);
-  rmw_node_t * node =
-    static_cast<rmw_node_t *>(publisher->data);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
-  rmw_context_impl_s * context_impl =
-    static_cast<rmw_context_impl_s *>(node->context->impl);
-  RMW_CHECK_ARGUMENT_FOR_NULL(context_impl, RMW_RET_INVALID_ARGUMENT);
-  auto node_data = context_impl->get_node_data(node);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node_data, RMW_RET_INVALID_ARGUMENT);
-  auto publisher_data = node_data->get_pub_data(publisher);
+  auto * publisher_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher_data, RMW_RET_INVALID_ARGUMENT);
 
   return publisher_data->publish_serialized_message(
     serialized_message,
-    context_impl->shm().get()
-  );
+    publisher_data->shm());
 }
 
 //==============================================================================
@@ -706,15 +666,7 @@ rmw_publisher_assert_liveliness(const rmw_publisher_t * publisher)
   RMW_CHECK_FOR_NULL_WITH_MSG(
     publisher->data, "publisher data is null",
     return RMW_RET_INVALID_ARGUMENT);
-  rmw_node_t * node =
-    static_cast<rmw_node_t *>(publisher->data);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
-  rmw_context_impl_s * context_impl =
-    static_cast<rmw_context_impl_s *>(node->context->impl);
-  RMW_CHECK_ARGUMENT_FOR_NULL(context_impl, RMW_RET_INVALID_ARGUMENT);
-  auto node_data = context_impl->get_node_data(node);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node_data, RMW_RET_INVALID_ARGUMENT);
-  auto pub_data = node_data->get_pub_data(publisher);
+  auto * pub_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
   RMW_CHECK_ARGUMENT_FOR_NULL(pub_data, RMW_RET_INVALID_ARGUMENT);
 
   if (!pub_data->liveliness_is_valid()) {
@@ -757,10 +709,10 @@ rmw_serialize(
   }
 
   auto callbacks = static_cast<const message_type_support_callbacks_t *>(ts->data);
-  auto tss = rmw_zenoh_cpp::MessageTypeSupport(callbacks);
-  auto data_length = tss.get_estimated_serialized_size(ros_message, callbacks);
-  if (serialized_message->buffer_capacity < data_length) {
-    if (rmw_serialized_message_resize(serialized_message, data_length) != RMW_RET_OK) {
+  auto tss = rmw_zenoh_cpp::TypeSupport(callbacks);
+  auto max_data_length = tss.get_estimated_serialized_size(ros_message, callbacks);
+  if (serialized_message->buffer_capacity < max_data_length) {
+    if (rmw_serialized_message_resize(serialized_message, max_data_length) != RMW_RET_OK) {
       rmw_reset_error();
       RMW_SET_ERROR_MSG("unable to dynamically resize serialized message");
       return RMW_RET_ERROR;
@@ -768,12 +720,11 @@ rmw_serialize(
   }
 
   eprosima::fastcdr::FastBuffer buffer(
-    reinterpret_cast<char *>(serialized_message->buffer), data_length);
+    reinterpret_cast<char *>(serialized_message->buffer), max_data_length);
   rmw_zenoh_cpp::Cdr ser(buffer);
 
   auto ret = tss.serialize_ros_message(ros_message, ser.get_cdr(), callbacks);
-  serialized_message->buffer_length = data_length;
-  serialized_message->buffer_capacity = data_length;
+  serialized_message->buffer_length = ser.get_serialized_data_length();
   return ret == true ? RMW_RET_OK : RMW_RET_ERROR;
 }
 
@@ -792,7 +743,7 @@ rmw_deserialize(
   }
 
   auto callbacks = static_cast<const message_type_support_callbacks_t *>(ts->data);
-  auto tss = rmw_zenoh_cpp::MessageTypeSupport(callbacks);
+  auto tss = rmw_zenoh_cpp::TypeSupport(callbacks);
   eprosima::fastcdr::FastBuffer buffer(
     reinterpret_cast<char *>(serialized_message->buffer), serialized_message->buffer_length);
   rmw_zenoh_cpp::Cdr deser(buffer);
@@ -1112,6 +1063,13 @@ rmw_take(
     static_cast<rmw_zenoh_cpp::SubscriptionData *>(subscription->data);
   RMW_CHECK_ARGUMENT_FOR_NULL(sub_data, RMW_RET_INVALID_ARGUMENT);
 
+#if defined(TRACETOOLS_DISABLED)
+  return sub_data->take_one_message(ros_message, nullptr, taken);
+#else
+  static const bool tracing_enabled = ros_trace_compile_status();
+  if (!tracing_enabled) {
+    return sub_data->take_one_message(ros_message, nullptr, taken);
+  }
   rmw_message_info_t message_info{};
   rmw_ret_t ret = sub_data->take_one_message(ros_message, &message_info, taken);
   TRACEPOINT(
@@ -1121,6 +1079,7 @@ rmw_take(
     message_info.source_timestamp,
     *taken);
   return ret;
+#endif
 }
 
 //==============================================================================
@@ -1210,27 +1169,8 @@ rmw_take_sequence(
 
   *taken = 0;
 
-  rmw_ret_t ret;
-  while (*taken < count) {
-    bool one_taken = false;
-    ret = sub_data->take_one_message(
-      message_sequence->data[*taken],
-      &message_info_sequence->data[*taken], &one_taken);
-    if (ret != RMW_RET_OK) {
-      // If we are taking a sequence and the 2nd take in the sequence failed, we'll report
-      // RMW_RET_ERROR to the caller, but we will *also* tell the caller that there are valid
-      // messages already taken (via the message_sequence size).  It is up to the caller to deal
-      // with that situation appropriately.
-      break;
-    }
-
-    if (!one_taken) {
-      // No error, but there was nothing left to be taken, so break out of the loop
-      break;
-    }
-
-    (*taken)++;
-  }
+  rmw_ret_t ret = sub_data->take_sequence(
+    count, message_sequence, message_info_sequence, taken);
 
   message_sequence->size = *taken;
   message_info_sequence->size = *taken;
@@ -1253,7 +1193,6 @@ __rmw_take_serialized(
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription->data, RMW_RET_ERROR);
   RMW_CHECK_ARGUMENT_FOR_NULL(serialized_message, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(taken, RMW_RET_INVALID_ARGUMENT);
-  RMW_CHECK_ARGUMENT_FOR_NULL(message_info, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     subscription handle,
     subscription->implementation_identifier, rmw_zenoh_cpp::rmw_zenoh_identifier,
@@ -1271,7 +1210,7 @@ __rmw_take_serialized(
     rmw_take,
     static_cast<const void *>(subscription),
     static_cast<const void *>(serialized_message),
-    message_info->source_timestamp,
+    (message_info ? message_info->source_timestamp : 0LL),
     *taken);
   return ret;
 }
@@ -1301,6 +1240,7 @@ rmw_take_serialized_message_with_info(
   rmw_message_info_t * message_info,
   rmw_subscription_allocation_t * allocation)
 {
+  RMW_CHECK_ARGUMENT_FOR_NULL(message_info, RMW_RET_INVALID_ARGUMENT);
   static_cast<void>(allocation);
 
   return __rmw_take_serialized(subscription, serialized_message, taken, message_info);
@@ -2157,13 +2097,15 @@ rmw_wait(
   // signals to the upper layers that it isn't ready.  If something is ready, then we leave it as
   // a valid pointer.
 
-  {
-    // reset the trigger prior to attaching any entities
-    std::unique_lock<std::mutex> lock(wait_set_data->condition_mutex);
-    wait_set_data->triggered = false;
-  }
+  const bool zero_timeout =
+    (wait_timeout != nullptr && wait_timeout->sec == 0 && wait_timeout->nsec == 0);
+  if (!zero_timeout) {
+    {
+      // reset the trigger prior to attaching any entities
+      std::unique_lock<std::mutex> lock(wait_set_data->condition_mutex);
+      wait_set_data->triggered = false;
+    }
 
-  {
     // We explicitly do not lock the condition_mutex here
     // This is fine, as the attachment returns atomically if a signal was ready
     // If anything triggers after that point, wait_set_data->triggered will be set
@@ -2171,7 +2113,6 @@ rmw_wait(
     // Note taking the mutex here leads to a deadlock.
     bool skip_wait = check_and_attach_condition(
       subscriptions, guard_conditions, services, clients, events, wait_set_data);
-
 
     if (!skip_wait) {
       // now it is safe to take the lock
@@ -2188,12 +2129,10 @@ rmw_wait(
             return wait_set_data->triggered;
           });
       } else {
-        if (wait_timeout->sec != 0 || wait_timeout->nsec != 0) {
-          wait_set_data->condition_variable.wait_for(
-            lock,
-            std::chrono::nanoseconds(wait_timeout->nsec + RCUTILS_S_TO_NS(wait_timeout->sec)),
-            [wait_set_data]() {return wait_set_data->triggered;});
-        }
+        wait_set_data->condition_variable.wait_for(
+          lock,
+          std::chrono::nanoseconds(wait_timeout->nsec + RCUTILS_S_TO_NS(wait_timeout->sec)),
+          [wait_set_data]() {return wait_set_data->triggered;});
       }
     }
   }
@@ -2464,15 +2403,7 @@ rmw_get_gid_for_publisher(const rmw_publisher_t * publisher, rmw_gid_t * gid)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(gid, RMW_RET_INVALID_ARGUMENT);
-  rmw_node_t * node =
-    static_cast<rmw_node_t *>(publisher->data);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
-  rmw_context_impl_s * context_impl =
-    static_cast<rmw_context_impl_s *>(node->context->impl);
-  RMW_CHECK_ARGUMENT_FOR_NULL(context_impl, RMW_RET_INVALID_ARGUMENT);
-  auto node_data = context_impl->get_node_data(node);
-  RMW_CHECK_ARGUMENT_FOR_NULL(node_data, RMW_RET_INVALID_ARGUMENT);
-  auto pub_data = node_data->get_pub_data(publisher);
+  auto * pub_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
   RMW_CHECK_ARGUMENT_FOR_NULL(pub_data, RMW_RET_INVALID_ARGUMENT);
 
   gid->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;

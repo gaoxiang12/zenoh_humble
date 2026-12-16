@@ -14,6 +14,10 @@
 
 #include "liveliness_utils.hpp"
 
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -21,6 +25,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -35,6 +41,7 @@
 #include "rcpputils/scope_exit.hpp"
 
 #include "rmw/error_handling.h"
+#include "rmw/qos_profiles.h"
 
 namespace rmw_zenoh_cpp
 {
@@ -138,97 +145,176 @@ static const std::unordered_map<EntityType, std::string> entity_to_str = {
   {EntityType::Client, CLI_STR}
 };
 
-static const std::unordered_map<std::string, EntityType> str_to_entity = {
-  {NODE_STR, EntityType::Node},
-  {PUB_STR, EntityType::Publisher},
-  {SUB_STR, EntityType::Subscription},
-  {SRV_STR, EntityType::Service},
-  {CLI_STR, EntityType::Client}
-};
-
-static const std::unordered_map<std::string, rmw_qos_history_policy_e> str_to_qos_history = {
-  {std::to_string(RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT), RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT},
-  {std::to_string(RMW_QOS_POLICY_HISTORY_KEEP_LAST), RMW_QOS_POLICY_HISTORY_KEEP_LAST},
-  {std::to_string(RMW_QOS_POLICY_HISTORY_KEEP_ALL), RMW_QOS_POLICY_HISTORY_KEEP_ALL},
-  {std::to_string(RMW_QOS_POLICY_HISTORY_UNKNOWN), RMW_QOS_POLICY_HISTORY_UNKNOWN}
-};
-
-static const std::unordered_map<std::string,
-  rmw_qos_reliability_policy_e> str_to_qos_reliability = {
-  {std::to_string(RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT),
-    RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT},
-  {std::to_string(RMW_QOS_POLICY_RELIABILITY_RELIABLE), RMW_QOS_POLICY_RELIABILITY_RELIABLE},
-  {std::to_string(RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT), RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT},
-  {std::to_string(RMW_QOS_POLICY_RELIABILITY_UNKNOWN), RMW_QOS_POLICY_RELIABILITY_UNKNOWN}
-};
-
-static const std::unordered_map<std::string, rmw_qos_durability_policy_e> str_to_qos_durability = {
-  {std::to_string(RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT),
-    RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT},
-  {std::to_string(RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL),
-    RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL},
-  {std::to_string(RMW_QOS_POLICY_DURABILITY_VOLATILE), RMW_QOS_POLICY_DURABILITY_VOLATILE},
-  {std::to_string(RMW_QOS_POLICY_DURABILITY_UNKNOWN), RMW_QOS_POLICY_DURABILITY_UNKNOWN}
-};
-
-static const std::unordered_map<std::string, rmw_qos_liveliness_policy_e> str_to_qos_liveliness = {
-  {std::to_string(RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT),
-    RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT},
-  {std::to_string(RMW_QOS_POLICY_LIVELINESS_AUTOMATIC),
-    RMW_QOS_POLICY_LIVELINESS_AUTOMATIC},
-  {std::to_string(RMW_QOS_POLICY_LIVELINESS_MANUAL_BY_TOPIC),
-    RMW_QOS_POLICY_LIVELINESS_MANUAL_BY_TOPIC},
-  {std::to_string(RMW_QOS_POLICY_LIVELINESS_UNKNOWN), RMW_QOS_POLICY_LIVELINESS_UNKNOWN},
-};
-
-std::vector<std::string> split_keyexpr(
-  const std::string & keyexpr,
-  const char delim = KEYEXPR_DELIMITER)
+std::optional<EntityType> parse_entity_type(std::string_view s) noexcept
 {
-  std::vector<std::string> result = {};
-  size_t start = 0;
-  size_t end = keyexpr.find(delim);
-  while (end != std::string::npos) {
-    result.push_back(keyexpr.substr(start, end - start));
-    start = end + 1;
-    end = keyexpr.find(delim, start);
+  if (s == NODE_STR) {
+    return EntityType::Node;
   }
-  // Finally add the last substr.
-  result.push_back(keyexpr.substr(start));
-  return result;
+  if (s == PUB_STR) {
+    return EntityType::Publisher;
+  }
+  if (s == SUB_STR) {
+    return EntityType::Subscription;
+  }
+  if (s == SRV_STR) {
+    return EntityType::Service;
+  }
+  if (s == CLI_STR) {
+    return EntityType::Client;
+  }
+  return std::nullopt;
+}
+
+std::string demangle_sv(std::string_view input)
+{
+  std::string output(input);
+  std::replace(output.begin(), output.end(), SLASH_REPLACEMENT, '/');
+  return output;
+}
+
+template<size_t N>
+size_t split_keyexpr(
+  std::string_view keyexpr,
+  std::array<std::string_view, N> & out,
+  const char delim = KEYEXPR_DELIMITER,
+  bool * has_empty = nullptr) noexcept
+{
+  size_t count = 0;
+  size_t start = 0;
+  if (has_empty != nullptr) {
+    *has_empty = false;
+  }
+  while (true) {
+    const size_t end = keyexpr.find(delim, start);
+    const std::string_view part = (end == std::string_view::npos) ?
+      keyexpr.substr(start) : keyexpr.substr(start, end - start);
+    if (has_empty != nullptr && part.empty()) {
+      *has_empty = true;
+    }
+    if (count < N) {
+      out[count] = part;
+    }
+    ++count;
+    if (end == std::string_view::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return count;
 }
 
 ///=============================================================================
-// Helper function to convert string to size_t.
-// The function is templated to enable conversion to size_t or std::size_t.
+// Helper function to convert string_view to an unsigned/integer type without allocations.
 template<typename T>
-std::optional<T> str_to_size_t(const std::string & str, const T default_value)
+std::optional<T> str_to_size_t(std::string_view str, const T default_value)
 {
   if (str.empty()) {
     return default_value;
   }
-  errno = 0;
-  char * endptr;
-  // TODO(Yadunund): strtoul returns an unsigned long, not size_t.
-  // Depending on the architecture and platform, these may not be the same size.
-  // Further, if the incoming str is a signed integer, storing it in a size_t is incorrect.
-  // We should fix this piece of code to deal with both of those situations.
-  size_t num = strtoul(str.c_str(), &endptr, 10);
-  if (endptr == str.c_str()) {
-    // No values were converted, this is an error
-    RMW_SET_ERROR_MSG("no valid numbers available");
-    return std::nullopt;
-  } else if (*endptr != '\0') {
-    // There was junk after the number
-    RMW_SET_ERROR_MSG("non-numeric values");
-    return std::nullopt;
-  } else if (errno != 0) {
-    // Some other error occurred, which may include overflow or underflow
+  uint64_t num = 0;
+  const char * begin = str.data();
+  const char * end = str.data() + str.size();
+  const auto res = std::from_chars(begin, end, num, 10);
+  if (res.ec == std::errc::result_out_of_range ||
+    num > static_cast<uint64_t>(std::numeric_limits<T>::max()))
+  {
     RMW_SET_ERROR_MSG(
       "an undefined error occurred while getting the number, this may be an overflow");
     return std::nullopt;
   }
-  return num;
+  if (res.ptr == begin) {
+    RMW_SET_ERROR_MSG("no valid numbers available");
+    return std::nullopt;
+  }
+  if (res.ptr != end) {
+    RMW_SET_ERROR_MSG("non-numeric values");
+    return std::nullopt;
+  }
+  return static_cast<T>(num);
+}
+
+std::optional<rmw_qos_history_policy_e> parse_qos_history(
+  std::string_view s, rmw_qos_history_policy_e def)
+{
+  if (s.empty()) {
+    return def;
+  }
+  auto val = str_to_size_t<uint32_t>(s, 0);
+  if (!val.has_value()) {
+    return std::nullopt;
+  }
+  switch (*val) {
+    case RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT:
+    case RMW_QOS_POLICY_HISTORY_KEEP_LAST:
+    case RMW_QOS_POLICY_HISTORY_KEEP_ALL:
+    case RMW_QOS_POLICY_HISTORY_UNKNOWN:
+      return static_cast<rmw_qos_history_policy_e>(*val);
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<rmw_qos_reliability_policy_e> parse_qos_reliability(
+  std::string_view s, rmw_qos_reliability_policy_e def)
+{
+  if (s.empty()) {
+    return def;
+  }
+  auto val = str_to_size_t<uint32_t>(s, 0);
+  if (!val.has_value()) {
+    return std::nullopt;
+  }
+  switch (*val) {
+    case RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT:
+    case RMW_QOS_POLICY_RELIABILITY_RELIABLE:
+    case RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT:
+    case RMW_QOS_POLICY_RELIABILITY_UNKNOWN:
+      return static_cast<rmw_qos_reliability_policy_e>(*val);
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<rmw_qos_durability_policy_e> parse_qos_durability(
+  std::string_view s, rmw_qos_durability_policy_e def)
+{
+  if (s.empty()) {
+    return def;
+  }
+  auto val = str_to_size_t<uint32_t>(s, 0);
+  if (!val.has_value()) {
+    return std::nullopt;
+  }
+  switch (*val) {
+    case RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT:
+    case RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL:
+    case RMW_QOS_POLICY_DURABILITY_VOLATILE:
+    case RMW_QOS_POLICY_DURABILITY_UNKNOWN:
+      return static_cast<rmw_qos_durability_policy_e>(*val);
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<rmw_qos_liveliness_policy_e> parse_qos_liveliness(
+  std::string_view s, rmw_qos_liveliness_policy_e def)
+{
+  if (s.empty()) {
+    return def;
+  }
+  auto val = str_to_size_t<uint32_t>(s, 0);
+  if (!val.has_value()) {
+    return std::nullopt;
+  }
+  switch (*val) {
+    case RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT:
+    case RMW_QOS_POLICY_LIVELINESS_AUTOMATIC:
+    case RMW_QOS_POLICY_LIVELINESS_MANUAL_BY_TOPIC:
+    case RMW_QOS_POLICY_LIVELINESS_UNKNOWN:
+      return static_cast<rmw_qos_liveliness_policy_e>(*val);
+    default:
+      return std::nullopt;
+  }
 }
 }  // namespace
 
@@ -298,46 +384,46 @@ std::string qos_to_keyexpr(const rmw_qos_profile_t & qos)
 }
 
 ///=============================================================================
-std::optional<rmw_qos_profile_t> keyexpr_to_qos(const std::string & keyexpr)
+std::optional<rmw_qos_profile_t> keyexpr_to_qos(std::string_view keyexpr)
 {
   const rmw_qos_profile_t & default_qos = QoS::get().default_qos();
-  rmw_qos_profile_t qos;
+  rmw_qos_profile_t qos = rmw_qos_profile_unknown;
 
-  const std::vector<std::string> parts = split_keyexpr(keyexpr, QOS_DELIMITER);
-  if (parts.size() < 6) {
+  std::array<std::string_view, 6> parts;
+  if (split_keyexpr(keyexpr, parts, QOS_DELIMITER) < 6) {
     return std::nullopt;
   }
-  const std::vector<std::string> history_parts = split_keyexpr(parts[2], QOS_COMPONENT_DELIMITER);
-  if (history_parts.size() < 2) {
+  std::array<std::string_view, 2> history_parts;
+  if (split_keyexpr(parts[2], history_parts, QOS_COMPONENT_DELIMITER) < 2) {
     return std::nullopt;
   }
-  const std::vector<std::string> deadline_parts = split_keyexpr(parts[3], QOS_COMPONENT_DELIMITER);
-  if (deadline_parts.size() < 2) {
+  std::array<std::string_view, 2> deadline_parts;
+  if (split_keyexpr(parts[3], deadline_parts, QOS_COMPONENT_DELIMITER) < 2) {
     return std::nullopt;
   }
-  const std::vector<std::string> lifespan_parts = split_keyexpr(parts[4], QOS_COMPONENT_DELIMITER);
-  if (lifespan_parts.size() < 2) {
+  std::array<std::string_view, 2> lifespan_parts;
+  if (split_keyexpr(parts[4], lifespan_parts, QOS_COMPONENT_DELIMITER) < 2) {
     return std::nullopt;
   }
-  const std::vector<std::string> liveliness_parts =
-    split_keyexpr(parts[5], QOS_COMPONENT_DELIMITER);
-  if (liveliness_parts.size() < 3) {
+  std::array<std::string_view, 3> liveliness_parts;
+  if (split_keyexpr(parts[5], liveliness_parts, QOS_COMPONENT_DELIMITER) < 3) {
     return std::nullopt;
   }
 
-  try {
-    qos.history = history_parts[0].empty() ? default_qos.history : str_to_qos_history.at(
-      history_parts[0]);
-    qos.reliability = parts[0].empty() ? default_qos.reliability : str_to_qos_reliability.at(
-      parts[0]);
-    qos.durability = parts[1].empty() ? default_qos.durability : str_to_qos_durability.at(parts[1]);
-    qos.liveliness =
-      liveliness_parts[0].empty() ? default_qos.liveliness : str_to_qos_liveliness.at(
-      liveliness_parts[0]);
-  } catch (const std::exception & e) {
-    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("Error setting QoS values from strings: %s", e.what());
+  const auto maybe_history = parse_qos_history(history_parts[0], default_qos.history);
+  const auto maybe_reliability = parse_qos_reliability(parts[0], default_qos.reliability);
+  const auto maybe_durability = parse_qos_durability(parts[1], default_qos.durability);
+  const auto maybe_liveliness = parse_qos_liveliness(liveliness_parts[0], default_qos.liveliness);
+  if (!maybe_history.has_value() || !maybe_reliability.has_value() ||
+    !maybe_durability.has_value() || !maybe_liveliness.has_value())
+  {
+    RMW_SET_ERROR_MSG("Error setting QoS values from strings");
     return std::nullopt;
   }
+  qos.history = *maybe_history;
+  qos.reliability = *maybe_reliability;
+  qos.durability = *maybe_durability;
+  qos.liveliness = *maybe_liveliness;
   const auto maybe_depth = str_to_size_t(history_parts[1], default_qos.depth);
   const auto maybe_deadline_s = str_to_size_t(deadline_parts[0], default_qos.deadline.sec);
   const auto maybe_deadline_ns = str_to_size_t(deadline_parts[1], default_qos.deadline.nsec);
@@ -481,27 +567,29 @@ std::shared_ptr<Entity> Entity::make(
 }
 
 ///=============================================================================
-std::shared_ptr<Entity> Entity::make(const std::string & keyexpr)
+std::shared_ptr<Entity> Entity::make(std::string_view keyexpr)
 {
-  std::vector<std::string> parts = split_keyexpr(keyexpr);
-  // Every token will contain at least 7 parts:
-  // (ADMIN_SPACE, domain_id, zid, id, entity_type, namespace, node_name).
-  // Basic validation.
-  if (parts.size() < KEYEXPR_INDEX_MIN + 1) {
+  std::array<std::string_view, KEYEXPR_INDEX_MAX + 1> parts;
+  bool has_empty = false;
+  const size_t part_count = split_keyexpr(keyexpr, parts, KEYEXPR_DELIMITER, &has_empty);
+  // Every token will contain at least KEYEXPR_INDEX_MIN + 1 parts.
+  if (part_count < KEYEXPR_INDEX_MIN + 1) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Received invalid liveliness token with %lu/%d parts: %s",
-      parts.size(),
-      KEYEXPR_INDEX_MIN + 1, keyexpr.c_str());
+      "Received invalid liveliness token with %zu/%d parts: %.*s",
+      part_count,
+      KEYEXPR_INDEX_MIN + 1,
+      static_cast<int>(keyexpr.size()),
+      keyexpr.data());
     return nullptr;
   }
-  for (const std::string & p : parts) {
-    if (p.empty()) {
-      RMW_ZENOH_LOG_ERROR_NAMED(
-        "rmw_zenoh_cpp",
-        "Received invalid liveliness token with empty parts: %s", keyexpr.c_str());
-      return nullptr;
-    }
+  if (has_empty) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp",
+      "Received invalid liveliness token with empty parts: %.*s",
+      static_cast<int>(keyexpr.size()),
+      keyexpr.data());
+    return nullptr;
   }
 
   if (parts[KeyexprIndex::AdminSpace] != ADMIN_SPACE) {
@@ -512,29 +600,38 @@ std::shared_ptr<Entity> Entity::make(const std::string & keyexpr)
   }
 
   // Get the entity, ie NN, MP, MS, SS, SC.
-  std::string & entity_str = parts[KeyexprIndex::EntityStr];
-  std::unordered_map<std::string, EntityType>::const_iterator entity_it =
-    str_to_entity.find(entity_str);
-  if (entity_it == str_to_entity.end()) {
+  const std::string_view entity_str = parts[KeyexprIndex::EntityStr];
+  const std::optional<EntityType> maybe_entity = parse_entity_type(entity_str);
+  if (!maybe_entity.has_value()) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Received liveliness token with invalid entity %s.", entity_str.c_str());
+      "Received liveliness token with invalid entity %.*s.",
+      static_cast<int>(entity_str.size()),
+      entity_str.data());
     return nullptr;
   }
 
-  EntityType entity_type = entity_it->second;
-  std::size_t domain_id = std::stoul(parts[KeyexprIndex::DomainId]);
-  std::string & zid = parts[KeyexprIndex::Zid];
-  std::string & nid = parts[KeyexprIndex::Nid];
-  std::string & id = parts[KeyexprIndex::Id];
-  std::string enclave = demangle_name(std::move(parts[KeyexprIndex::Enclave]));
-  std::string ns = demangle_name(std::move(parts[KeyexprIndex::Namespace]));
-  std::string node_name = demangle_name(std::move(parts[KeyexprIndex::NodeName]));
+  const auto maybe_domain_id = str_to_size_t<std::size_t>(parts[KeyexprIndex::DomainId], 0);
+  if (!maybe_domain_id.has_value()) {
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp",
+      "Received liveliness token with invalid domain_id.");
+    return nullptr;
+  }
+
+  EntityType entity_type = *maybe_entity;
+  std::size_t domain_id = *maybe_domain_id;
+  std::string zid(parts[KeyexprIndex::Zid]);
+  std::string nid(parts[KeyexprIndex::Nid]);
+  std::string id(parts[KeyexprIndex::Id]);
+  std::string enclave = demangle_sv(parts[KeyexprIndex::Enclave]);
+  std::string ns = demangle_sv(parts[KeyexprIndex::Namespace]);
+  std::string node_name = demangle_sv(parts[KeyexprIndex::NodeName]);
   std::optional<TopicInfo> topic_info = std::nullopt;
 
   // Populate topic_info if we have a token for an entity other than a node.
   if (entity_type != EntityType::Node) {
-    if (parts.size() < KEYEXPR_INDEX_MAX + 1) {
+    if (part_count < KEYEXPR_INDEX_MAX + 1) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",
         "Received liveliness token for non-node entity without required parameters.");
@@ -549,9 +646,9 @@ std::shared_ptr<Entity> Entity::make(const std::string & keyexpr)
     }
     topic_info = TopicInfo{
       domain_id,
-      demangle_name(std::move(parts[KeyexprIndex::TopicName])),
-      demangle_name(std::move(parts[KeyexprIndex::TopicType])),
-      demangle_name(std::move(parts[KeyexprIndex::TopicTypeHash])),
+      demangle_sv(parts[KeyexprIndex::TopicName]),
+      demangle_sv(parts[KeyexprIndex::TopicType]),
+      demangle_sv(parts[KeyexprIndex::TopicTypeHash]),
       std::move(qos.value())
     };
   }
@@ -644,40 +741,31 @@ bool Entity::operator==(const Entity & other) const
 ///=============================================================================
 std::string mangle_name(const std::string & input)
 {
-  std::string output = "";
-  for (std::size_t i = 0; i < input.length(); ++i) {
-    if (input[i] == '/') {
-      output += SLASH_REPLACEMENT;
-    } else {
-      output += input[i];
-    }
-  }
+  std::string output = input;
+  std::replace(output.begin(), output.end(), '/', SLASH_REPLACEMENT);
   return output;
 }
 
 ///=============================================================================
 std::string demangle_name(const std::string & input)
 {
-  std::string output = "";
-  for (std::size_t i = 0; i < input.length(); ++i) {
-    if (input[i] == SLASH_REPLACEMENT) {
-      output += '/';
-    } else {
-      output += input[i];
-    }
-  }
-  return output;
+  return demangle_sv(input);
 }
 }  // namespace liveliness
 
 ///=============================================================================
-size_t hash_gid(const std::array<uint8_t, 16> gid)
+size_t hash_gid(const std::array<uint8_t, 16> & gid)
 {
-  std::stringstream hash_str;
-  hash_str << std::hex;
-  for (const auto & g : gid) {
-    hash_str << static_cast<int>(g);
-  }
-  return std::hash<std::string>{}(hash_str.str());
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  std::memcpy(&lo, gid.data(), sizeof(lo));
+  std::memcpy(&hi, gid.data() + sizeof(lo), sizeof(hi));
+  uint64_t h = lo ^ (hi * 0x9e3779b97f4a7c15ULL);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return static_cast<size_t>(h);
 }
 }  // namespace rmw_zenoh_cpp

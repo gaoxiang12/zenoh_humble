@@ -34,7 +34,10 @@ public:
     const std::array<uint8_t, 16> source_gid);
 
   explicit AttachmentData(const zenoh::Bytes & bytes);
-  explicit AttachmentData(AttachmentData && data);
+  AttachmentData(AttachmentData && data);
+  AttachmentData & operator=(AttachmentData && data) = default;
+  AttachmentData(const AttachmentData & data) = default;
+  AttachmentData & operator=(const AttachmentData & data) = default;
 
   int64_t sequence_number() const;
   int64_t source_timestamp() const;

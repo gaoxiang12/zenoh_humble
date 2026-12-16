@@ -18,7 +18,6 @@
 
 #include <condition_variable>
 #include <mutex>
-#include <unordered_set>
 
 #include "rmw_wait_set_data.hpp"
 
@@ -40,7 +39,7 @@ public:
 private:
   mutable std::mutex internal_mutex_;
   bool has_triggered_;
-  std::unordered_set<rmw_wait_set_data_t *> wait_set_data_;
+  WaitSetDataSet wait_set_data_;
 };
 }  // namespace rmw_zenoh_cpp
 

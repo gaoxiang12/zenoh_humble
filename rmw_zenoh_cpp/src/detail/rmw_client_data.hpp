@@ -136,14 +136,16 @@ private:
   const void * response_type_support_impl_;
   std::shared_ptr<RequestTypeSupport> request_type_support_;
   std::shared_ptr<ResponseTypeSupport> response_type_support_;
+  // Cached serialization buffer pool from context.
+  std::shared_ptr<BufferPool> buffer_pool_;
   // Deque to store the replies in the order they arrive.
   std::deque<std::unique_ptr<rmw_zenoh_cpp::ZenohReply>> reply_queue_;
   // Wait set data.
-  std::unordered_set<rmw_wait_set_data_t *> wait_set_data_;
+  WaitSetDataSet wait_set_data_;
   // Data callback manager.
   DataCallbackManager data_callback_mgr_;
   // Sequence number for queries.
-  size_t sequence_number_;
+  std::atomic<size_t> sequence_number_;
   // Shutdown flag.
   std::atomic<bool> is_shutdown_;
   // Whether the object has ever successfully been initialized.
