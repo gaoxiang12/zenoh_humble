@@ -89,6 +89,25 @@ std::optional<size_t> zenoh_shm_message_size_threshold();
 /// Return true when RMW_ZENOH_DISABLE_GRAPH_CACHE is set to "1" or "true",
 /// allowing fixed-topology nodes to skip subscribing to @ros2_lv/<domain>/**.
 bool zenoh_disable_graph_cache();
+
+///=============================================================================
+/// Return true when RMW_ZENOH_EXPRESS is set to "1" or "true", setting
+/// is_express on publishers, queriers, and replies to bypass batching delay.
+bool zenoh_enable_express();
+
+///=============================================================================
+/// Return true unless RMW_ZENOH_SHM_RPC is explicitly set to "0" or "false".
+/// Controls whether ClientData/ServiceData serialize large payloads directly
+/// into SHM when SHM is enabled on the session.
+bool zenoh_enable_shm_rpc();
+
+///=============================================================================
+/// Return optional SHM pool size in bytes for the lazy 8-byte-aligned loaned
+/// message provider, configured via RMW_ZENOH_LOANED_SHM_POOL_SIZE_BYTES.
+std::optional<size_t> zenoh_loaned_shm_pool_size();
+
+/// Per-publisher budget for raw sensor_msgs/Image frames. Zero keeps the session pools.
+size_t zenoh_image_pool_size();
 }  // namespace rmw_zenoh_cpp
 
 #endif  // DETAIL__ZENOH_CONFIG_HPP_

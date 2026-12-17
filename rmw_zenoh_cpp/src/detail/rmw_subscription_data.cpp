@@ -19,10 +19,12 @@
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,12 +35,10 @@
 #include "attachment_helpers.hpp"
 #include "cdr.hpp"
 #include "identifier.hpp"
-#include "rmw_context_impl_s.hpp"
-#include "message_type_support.hpp"
 #include "logging_macros.hpp"
+#include "message_type_support.hpp"
 #include "qos.hpp"
-
-#include "rcpputils/scope_exit.hpp"
+#include "rmw_context_impl_s.hpp"
 
 #include "rmw/error_handling.h"
 #include "rmw/get_topic_endpoint_info.h"
@@ -82,8 +82,6 @@ std::shared_ptr<SubscriptionData> SubscriptionData::make(
   // change the graph and liveliness token code.
   const char * type_hash_c_str = "TypeHashNotSupported";
 
-  // Everything above succeeded and is setup properly. Now declare a subscriber
-  // with Zenoh; after this, callbacks may come in at any time.
   std::size_t domain_id = node_info.domain_id_;
   auto entity = liveliness::Entity::make(
     session->get_zid(),
@@ -106,19 +104,17 @@ std::shared_ptr<SubscriptionData> SubscriptionData::make(
     return nullptr;
   }
 
-  auto sub_data = std::shared_ptr<SubscriptionData>(
-    new SubscriptionData{
-      node,
-      graph_cache,
-      std::move(entity),
-      std::move(session),
-      type_support->data,
-      std::move(message_type_support),
-      sub_options
-    });
+  auto sub_data = std::make_shared<SubscriptionData>(
+    PassKey{},
+    node,
+    std::move(graph_cache),
+    std::move(entity),
+    std::move(session),
+    type_support->data,
+    std::move(message_type_support),
+    sub_options);
 
   if (!sub_data->init()) {
-    // init() already set the error
     return nullptr;
   }
 
@@ -127,6 +123,7 @@ std::shared_ptr<SubscriptionData> SubscriptionData::make(
 
 ///=============================================================================
 SubscriptionData::SubscriptionData(
+  PassKey,
   const rmw_node_t * rmw_node,
   std::shared_ptr<GraphCache> graph_cache,
   std::shared_ptr<liveliness::Entity> entity,
@@ -144,7 +141,6 @@ SubscriptionData::SubscriptionData(
   message_queue_(
     entity_->topic_info()->qos_.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL,
     entity_->topic_info()->qos_.depth),
-  last_known_published_msg_({}),
   reception_sn_(0),
   is_shutdown_(false),
   initialized_(false)
@@ -152,8 +148,6 @@ SubscriptionData::SubscriptionData(
 }
 
 ///=============================================================================
-// We have to use an "init" function here, rather than do this in the constructor, because we use
-// enable_shared_from_this, which is not available in constructors.
 bool SubscriptionData::init()
 {
   zenoh::ZResult result;
@@ -164,31 +158,38 @@ bool SubscriptionData::init()
   }
 
   rmw_context_impl_t * context_impl = static_cast<rmw_context_impl_t *>(rmw_node_->context->impl);
-
   sess_ = context_impl->session();
 
   std::weak_ptr<SubscriptionData> data_wp = shared_from_this();
   auto on_sample = [data_wp](const zenoh::Sample & sample) {
       auto sub_data = data_wp.lock();
       if (sub_data == nullptr) {
+        const std::string_view ke = sample.get_keyexpr().as_string_view();
         RMW_ZENOH_LOG_ERROR_NAMED(
           "rmw_zenoh_cpp",
-          "SubscriberCallback triggered over %s.",
-          std::string(sample.get_keyexpr().as_string_view()).c_str()
-        );
+          "SubscriberCallback triggered over %.*s.",
+          static_cast<int>(ke.size()), ke.data());
         return;
       }
       auto attachment = sample.get_attachment();
       if (!attachment.has_value()) {
+        const std::string_view ke = sample.get_keyexpr().as_string_view();
         RMW_ZENOH_LOG_ERROR_NAMED(
           "rmw_zenoh_cpp",
-          "Unable to obtain attachment for topic '%s'",
-          std::string(sample.get_keyexpr().as_string_view()).c_str());
+          "Unable to obtain attachment for topic '%.*s'",
+          static_cast<int>(ke.size()), ke.data());
         return;
       }
-      auto attachment_value = attachment.value();
 
-      AttachmentData attachment_data(attachment_value);
+      AttachmentData attachment_data;
+      if (!AttachmentData::try_parse(attachment.value().get(), attachment_data)) {
+        const std::string_view ke = sample.get_keyexpr().as_string_view();
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp",
+          "Invalid attachment for topic '%.*s'",
+          static_cast<int>(ke.size()), ke.data());
+        return;
+      }
       sub_data->add_new_message(
         SubscriptionData::Message(
           sample.get_payload(),
@@ -210,22 +211,16 @@ bool SubscriptionData::init()
     using RecoveryOptions = AdvancedSubscriberOptions::RecoveryOptions;
     auto adv_sub_opts = AdvancedSubscriberOptions::create_default();
     adv_sub_opts.subscriber_options = base_sub_opts;
-    // Allow this subscriber to be detected through liveliness.
     adv_sub_opts.subscriber_detection = true;
     adv_sub_opts.query_timeout_ms = std::numeric_limits<uint64_t>::max();
-    // History can only be retransmitted by Publishers that enable caching.
     adv_sub_opts.history = AdvancedSubscriberOptions::HistoryOptions::create_default();
-    // Enable detection of late joiner publishers and query for their historical data.
     adv_sub_opts.history->detect_late_publishers = true;
     adv_sub_opts.history->max_samples = qos.depth;
     if (qos.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE) {
-      // Activate recovery of lost samples.
-      // This requires the Publisher to have sample_miss_detection configured,
-      // which is the case for a RELIABLE + TRANSIENT_LOCAL Publisher.
       adv_sub_opts.recovery = AdvancedSubscriberOptions::RecoveryOptions{};
       adv_sub_opts.recovery->last_sample_miss_detection = RecoveryOptions::Heartbeat{};
     }
-    auto adv_sub = context_impl->session()->ext().declare_advanced_subscriber(
+    auto adv_sub = sess_->ext().declare_advanced_subscriber(
       sub_ke,
       std::move(on_sample),
       zenoh::closures::none,
@@ -235,7 +230,7 @@ bool SubscriptionData::init()
       sub_.emplace<zenoh::ext::AdvancedSubscriber<void>>(std::move(adv_sub));
     }
   } else {
-    auto plain_sub = context_impl->session()->declare_subscriber(
+    auto plain_sub = sess_->declare_subscriber(
       sub_ke,
       std::move(on_sample),
       zenoh::closures::none,
@@ -250,10 +245,8 @@ bool SubscriptionData::init()
     return false;
   }
 
-  // Publish to the graph that a new subscription is in town.
-  std::string liveliness_keyexpr = entity_->liveliness_keyexpr();
-  token_ = context_impl->session()->liveliness_declare_token(
-    zenoh::KeyExpr(liveliness_keyexpr),
+  token_ = sess_->liveliness_declare_token(
+    zenoh::KeyExpr(entity_->liveliness_keyexpr()),
     zenoh::Session::LivelinessDeclarationOptions::create_default(),
     &result);
   if (result != Z_OK) {
@@ -264,7 +257,6 @@ bool SubscriptionData::init()
   }
 
   initialized_ = true;
-
   return true;
 }
 
@@ -284,9 +276,6 @@ const liveliness::TopicInfo & SubscriptionData::topic_info() const
 bool SubscriptionData::liveliness_is_valid() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  // The z_check function is now internal in zenoh-1.0.0 so we assume
-  // the liveliness token is still initialized as long as this entity has
-  // not been shutdown.
   return !is_shutdown_;
 }
 
@@ -313,10 +302,24 @@ SubscriptionData::~SubscriptionData()
   if (ret != RMW_RET_OK) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Error destructing publisher /%s.",
-      entity_->topic_info().value().name_.c_str()
-    );
+      "Error destructing subscription /%s.",
+      entity_->topic_info().value().name_.c_str());
   }
+  std::lock_guard<std::mutex> lock(loan_mutex_);
+  for (auto & slot : loaned_inline_) {
+    if (slot.has_value()) {
+      if (slot->heap != nullptr) {
+        ::operator delete(slot->heap, std::align_val_t(8));
+      }
+      slot.reset();
+    }
+  }
+  for (auto & [_, entry] : loaned_overflow_) {
+    if (entry.heap != nullptr) {
+      ::operator delete(entry.heap, std::align_val_t(8));
+    }
+  }
+  loaned_overflow_.clear();
 }
 
 ///=============================================================================
@@ -333,6 +336,7 @@ rmw_ret_t SubscriptionData::shutdown()
     }
     is_shutdown_ = true;
     initialized_ = false;
+    has_data_.store(false, std::memory_order_release);
     token = std::move(token_);
     token_.reset();
     sub = std::move(sub_);
@@ -340,10 +344,8 @@ rmw_ret_t SubscriptionData::shutdown()
     sess = std::move(sess_);
   }
 
-  // Remove any event callbacks registered to this subscription.
   graph_cache_->remove_qos_event_callbacks(entity_->gid_hash());
 
-  // Unregister this subscription from the ROS graph.
   zenoh::ZResult result = Z_OK;
   if (token.has_value()) {
     std::move(token).value().undeclare(&result);
@@ -391,12 +393,11 @@ bool SubscriptionData::queue_has_data_and_attach_condition_if_not(
   rmw_wait_set_data_t * wait_set_data)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!message_queue_.empty()) {
+  if (!is_shutdown_ && !message_queue_.empty()) {
     return true;
   }
 
   wait_set_data_.insert(wait_set_data);
-
   return false;
 }
 
@@ -405,8 +406,7 @@ bool SubscriptionData::detach_condition_and_queue_is_empty(rmw_wait_set_data_t *
 {
   std::lock_guard<std::mutex> lock(mutex_);
   wait_set_data_.erase(wait_set_data);
-
-  return message_queue_.empty();
+  return is_shutdown_ || message_queue_.empty();
 }
 
 ///=============================================================================
@@ -425,7 +425,7 @@ void SubscriptionData::fill_message_info(
   message_info->publisher_gid.implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
   std::memcpy(
     message_info->publisher_gid.data,
-    msg_data.attachment.copy_gid().data(),
+    msg_data.attachment.gid().data(),
     16);
   message_info->from_intra_process = false;
 }
@@ -436,7 +436,8 @@ rmw_ret_t SubscriptionData::deserialize_message(
   void * ros_message,
   rmw_message_info_t * message_info)
 {
-  const auto [payload_ptr, payload_size] = msg_data.payload.data_and_size();
+  const auto [payload_ptr, payload_size] =
+    msg_data.payload.data_and_size(thread_local_deser_scratch());
   if (payload_ptr == nullptr || payload_size == 0) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
@@ -466,18 +467,22 @@ rmw_ret_t SubscriptionData::take_one_message(
   bool * taken)
 {
   *taken = false;
+  if (!has_data_.load(std::memory_order_acquire)) {
+    return RMW_RET_OK;
+  }
 
   std::optional<Message> msg_data;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (is_shutdown_ || message_queue_.empty()) {
-      // This tells rcl that the check for a new message was done, but no messages have come in yet.
       return RMW_RET_OK;
     }
     msg_data.emplace(message_queue_.pop_front());
+    if (message_queue_.empty()) {
+      has_data_.store(false, std::memory_order_release);
+    }
   }
 
-  // Deserialize and destroy msg_data (releasing payload/SHM) outside mutex_.
   rmw_ret_t ret = deserialize_message(*msg_data, ros_message, message_info);
   if (ret == RMW_RET_OK) {
     *taken = true;
@@ -493,6 +498,9 @@ rmw_ret_t SubscriptionData::take_sequence(
   size_t * taken)
 {
   *taken = 0;
+  if (!has_data_.load(std::memory_order_acquire)) {
+    return RMW_RET_OK;
+  }
 
   constexpr size_t kInlineBatch = 32;
   std::array<std::optional<Message>, kInlineBatch> inline_batch;
@@ -515,21 +523,27 @@ rmw_ret_t SubscriptionData::take_sequence(
         heap_batch.emplace_back(message_queue_.pop_front());
       }
     }
+    if (message_queue_.empty()) {
+      has_data_.store(false, std::memory_order_release);
+    }
   }
 
   rmw_ret_t ret = RMW_RET_OK;
   const bool use_inline = (to_take <= kInlineBatch);
   for (size_t i = 0; i < to_take; ++i) {
-    const Message & msg = use_inline ? *inline_batch[i] : heap_batch[i];
+    // Release each frame's payload as soon as it has been deserialized.
+    Message msg = use_inline ? std::move(*inline_batch[i]) : std::move(heap_batch[i]);
     ret = deserialize_message(msg, message_sequence->data[i], &message_info_sequence->data[i]);
     if (ret != RMW_RET_OK) {
-      // Re-queue remaining unconsumed messages so failure semantics match per-message take.
       if (i + 1 < to_take) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!is_shutdown_) {
           for (size_t j = to_take; j-- > i + 1; ) {
             message_queue_.push_front_if_room(
               use_inline ? std::move(*inline_batch[j]) : std::move(heap_batch[j]));
+          }
+          if (!message_queue_.empty()) {
+            has_data_.store(true, std::memory_order_release);
           }
         }
       }
@@ -547,15 +561,20 @@ rmw_ret_t SubscriptionData::take_serialized_message(
   rmw_message_info_t * message_info)
 {
   *taken = false;
+  if (!has_data_.load(std::memory_order_acquire)) {
+    return RMW_RET_OK;
+  }
 
   std::optional<Message> msg_data;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (is_shutdown_ || message_queue_.empty()) {
-      // This tells rcl that the check for a new message was done, but no messages have come in yet.
       return RMW_RET_OK;
     }
     msg_data.emplace(message_queue_.pop_front());
+    if (message_queue_.empty()) {
+      has_data_.store(false, std::memory_order_release);
+    }
   }
 
   const size_t payload_size = msg_data->payload.size();
@@ -568,7 +587,7 @@ rmw_ret_t SubscriptionData::take_serialized_message(
   if (serialized_message->buffer_capacity < payload_size) {
     rmw_ret_t ret = rmw_serialized_message_resize(serialized_message, payload_size);
     if (ret != RMW_RET_OK) {
-      return ret;  // Error message already set
+      return ret;
     }
   }
   serialized_message->buffer_length = payload_size;
@@ -580,9 +599,156 @@ rmw_ret_t SubscriptionData::take_serialized_message(
 }
 
 ///=============================================================================
+bool SubscriptionData::can_loan_messages() const noexcept
+{
+  return type_support_ != nullptr && type_support_->is_plain();
+}
+
+///=============================================================================
+void SubscriptionData::store_loaned(LoanedMessageEntry && entry)
+{
+  std::lock_guard<std::mutex> lock(loan_mutex_);
+  for (auto & slot : loaned_inline_) {
+    if (!slot.has_value()) {
+      slot.emplace(std::move(entry));
+      return;
+    }
+  }
+  void * key = entry.ptr;
+  loaned_overflow_.emplace(key, std::move(entry));
+}
+
+///=============================================================================
+std::optional<SubscriptionData::LoanedMessageEntry> SubscriptionData::take_loaned(void * ptr)
+{
+  std::lock_guard<std::mutex> lock(loan_mutex_);
+  for (auto & slot : loaned_inline_) {
+    if (slot.has_value() && slot->ptr == ptr) {
+      LoanedMessageEntry entry = std::move(*slot);
+      slot.reset();
+      return entry;
+    }
+  }
+  auto it = loaned_overflow_.find(ptr);
+  if (it == loaned_overflow_.end()) {
+    return std::nullopt;
+  }
+  LoanedMessageEntry entry = std::move(it->second);
+  loaned_overflow_.erase(it);
+  return entry;
+}
+
+///=============================================================================
+rmw_ret_t SubscriptionData::take_loaned_message(
+  void ** loaned_message,
+  bool * taken,
+  rmw_message_info_t * message_info)
+{
+  *taken = false;
+  if (!can_loan_messages()) {
+    return RMW_RET_UNSUPPORTED;
+  }
+  if (!has_data_.load(std::memory_order_acquire)) {
+    return RMW_RET_OK;
+  }
+
+  std::optional<Message> msg_data;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_ || message_queue_.empty()) {
+      return RMW_RET_OK;
+    }
+    msg_data.emplace(message_queue_.pop_front());
+    if (message_queue_.empty()) {
+      has_data_.store(false, std::memory_order_release);
+    }
+  }
+
+  const size_t padded_size = type_support_->padded_plain_data_size();
+  const zenoh::Bytes & bytes = msg_data->payload.bytes();
+  void * zero_copy_ptr = nullptr;
+
+  ::z_bytes_slice_iterator_t it = ::z_bytes_get_slice_iterator(
+    zenoh::interop::as_loaned_c_ptr(bytes));
+  ::z_view_slice_t s0;
+  ::z_view_slice_t s1;
+  ::z_view_slice_t s2;
+  if (::z_bytes_slice_iterator_next(&it, &s0)) {
+    const uint8_t * d0 = ::z_slice_data(::z_loan(s0));
+    const size_t l0 = ::z_slice_len(::z_loan(s0));
+    if (::z_bytes_slice_iterator_next(&it, &s1)) {
+      if (!::z_bytes_slice_iterator_next(&it, &s2)) {
+        const uint8_t * d1 = ::z_slice_data(::z_loan(s1));
+        const size_t l1 = ::z_slice_len(::z_loan(s1));
+        if (l0 == 4 && is_native_cdr_header(d0, l0) &&
+          l1 >= padded_size && (reinterpret_cast<uintptr_t>(d1) % 8u) == 0u)
+        {
+          zero_copy_ptr = const_cast<uint8_t *>(d1);
+        }
+      }
+    } else {
+      if (l0 >= 4 + padded_size && is_native_cdr_header(d0, l0) &&
+        (reinterpret_cast<uintptr_t>(d0 + 4) % 8u) == 0u)
+      {
+        zero_copy_ptr = const_cast<uint8_t *>(d0 + 4);
+      }
+    }
+  }
+
+  LoanedMessageEntry entry;
+  if (zero_copy_ptr != nullptr) {
+    entry.ptr = zero_copy_ptr;
+    fill_message_info(*msg_data, message_info);
+    entry.msg = std::move(msg_data);
+  } else {
+    auto * heap = static_cast<uint8_t *>(
+      ::operator new(padded_size, std::align_val_t(8), std::nothrow));
+    if (heap == nullptr) {
+      RMW_SET_ERROR_MSG("failed to allocate loaned message buffer");
+      return RMW_RET_BAD_ALLOC;
+    }
+    std::memset(heap, 0, padded_size);
+    rmw_ret_t ret = deserialize_message(*msg_data, heap, message_info);
+    if (ret != RMW_RET_OK) {
+      ::operator delete(heap, std::align_val_t(8));
+      return ret;
+    }
+    entry.ptr = heap;
+    entry.heap = heap;
+  }
+
+  void * out_ptr = entry.ptr;
+  store_loaned(std::move(entry));
+  *loaned_message = out_ptr;
+  *taken = true;
+  return RMW_RET_OK;
+}
+
+///=============================================================================
+rmw_ret_t SubscriptionData::return_loaned_message(void * loaned_message)
+{
+  if (!can_loan_messages()) {
+    return RMW_RET_UNSUPPORTED;
+  }
+  auto entry = take_loaned(loaned_message);
+  if (!entry.has_value()) {
+    RMW_SET_ERROR_MSG("loaned message pointer does not belong to this subscription");
+    return RMW_RET_ERROR;
+  }
+  if (entry->heap != nullptr) {
+    ::operator delete(entry->heap, std::align_val_t(8));
+  }
+  // entry->msg drops here outside loan_mutex_, releasing ZShm/ZBytes.
+  return RMW_RET_OK;
+}
+
+///=============================================================================
 void SubscriptionData::add_new_message(
   SubscriptionData::Message && msg, std::string_view topic_name)
 {
+  const int64_t seq_num = msg.attachment.sequence_number();
+  const size_t gid_hash = hash_gid(msg.attachment.gid());
+
   // Declared before lock so evicted payload/SHM is destroyed after mutex_ is released.
   std::optional<Message> evicted;
   std::shared_ptr<EventsManager> events_mgr_to_notify;
@@ -593,9 +759,8 @@ void SubscriptionData::add_new_message(
     return;
   }
 
-  // Check for messages lost if the new sequence number is not monotonically increasing.
-  const int64_t seq_num = msg.attachment.sequence_number();
-  const size_t gid_hash = hash_gid(msg.attachment.copy_gid());
+  // Monotonic sequence tracking per publisher (ignores out-of-order older packets
+  // instead of falsely double-counting losses with std::abs).
   bool has_prev = false;
   int64_t prev_seq = 0;
   if (last_known_published_msg_.empty()) {
@@ -606,33 +771,52 @@ void SubscriptionData::add_new_message(
     } else if (last_pub_gid_hash_ == gid_hash) {
       has_prev = true;
       prev_seq = last_pub_seq_;
-      last_pub_seq_ = seq_num;
+      if (seq_num > last_pub_seq_) {
+        last_pub_seq_ = seq_num;
+      }
     } else {
       last_known_published_msg_.emplace(last_pub_gid_hash_, last_pub_seq_);
       last_known_published_msg_.emplace(gid_hash, seq_num);
+      tracked_pub_order_.emplace();
+      tracked_pub_order_->push_back(last_pub_gid_hash_);
+      tracked_pub_order_->push_back(gid_hash);
     }
   } else {
     auto [it, inserted] = last_known_published_msg_.emplace(gid_hash, seq_num);
     if (!inserted) {
       has_prev = true;
       prev_seq = it->second;
-      it->second = seq_num;
+      if (seq_num > it->second) {
+        it->second = seq_num;
+      }
+    } else {
+      if (!tracked_pub_order_.has_value()) {
+        tracked_pub_order_.emplace();
+      }
+      tracked_pub_order_->push_back(gid_hash);
+      while (last_known_published_msg_.size() > kMaxTrackedPublishers &&
+        !tracked_pub_order_->empty())
+      {
+        const size_t oldest = tracked_pub_order_->front();
+        tracked_pub_order_->pop_front();
+        if (oldest != gid_hash) {
+          last_known_published_msg_.erase(oldest);
+        }
+      }
     }
   }
-  if (has_prev) {
-    const int64_t seq_increment = std::abs(seq_num - prev_seq);
-    if (seq_increment > 1) {
-      const int32_t num_msg_lost =
-        static_cast<int32_t>(std::clamp(
-          seq_increment - 1,
-          static_cast<int64_t>(std::numeric_limits<int32_t>::min()),
-          static_cast<int64_t>(std::numeric_limits<int32_t>::max())));
-      if (events_mgr_ != nullptr) {
-        events_mgr_to_notify = events_mgr_;
-        lost_to_notify = num_msg_lost;
-      } else if (pending_message_lost_ <= std::numeric_limits<int64_t>::max() - num_msg_lost) {
-        pending_message_lost_ += num_msg_lost;
-      }
+
+  if (has_prev && seq_num > prev_seq &&
+    static_cast<uint64_t>(seq_num) - static_cast<uint64_t>(prev_seq) > 1u)
+  {
+    const uint64_t gap = static_cast<uint64_t>(seq_num) - static_cast<uint64_t>(prev_seq) - 1u;
+    const int32_t num_msg_lost = static_cast<int32_t>(std::min<uint64_t>(
+        gap, static_cast<uint64_t>(std::numeric_limits<int32_t>::max())));
+    if (events_mgr_ != nullptr) {
+      events_mgr_to_notify = events_mgr_;
+      lost_to_notify = num_msg_lost;
+    } else if (pending_message_lost_ <= std::numeric_limits<int64_t>::max() - num_msg_lost) {
+      pending_message_lost_ += num_msg_lost;
     }
   }
 
@@ -645,12 +829,13 @@ void SubscriptionData::add_new_message(
       static_cast<int>(topic_name.size()),
       topic_name.data());
   }
+  has_data_.store(true, std::memory_order_release);
 
-  // Notify wait sets under mutex_, then invoke event/user callbacks and drop evicted
-  // payload outside mutex_.
   wait_set_data_.notify_all();
   lock.unlock();
 
+  // Return a displaced KEEP_LAST frame before invoking potentially slow callbacks.
+  evicted.reset();
   if (events_mgr_to_notify != nullptr) {
     events_mgr_to_notify->update_event_status(ZENOH_EVENT_MESSAGE_LOST, lost_to_notify);
   }
@@ -662,7 +847,6 @@ void SubscriptionData::set_on_new_message_callback(
   rmw_event_callback_t callback,
   const void * user_data)
 {
-  // No mutex_ here: data_callback_mgr_ has its own synchronization.
   data_callback_mgr_.set_callback(user_data, std::move(callback));
 }
 

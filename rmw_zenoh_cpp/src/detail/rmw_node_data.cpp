@@ -123,29 +123,30 @@ bool NodeData::create_pub_data(
   const rosidl_message_type_support_t * type_support,
   const rmw_qos_profile_t * qos_profile)
 {
-  std::lock_guard<std::mutex> lock_guard(mutex_);
-  if (is_shutdown_.load(std::memory_order_acquire)) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "Unable to create PublisherData as the NodeData has been shutdown.");
-    return false;
-  }
-
-  if (pubs_.count(publisher) > 0) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "PublisherData already exists.");
-    return false;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Unable to create PublisherData as the NodeData has been shutdown.");
+      return false;
+    }
+    if (pubs_.count(publisher) > 0) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "PublisherData already exists.");
+      return false;
+    }
   }
 
   auto pub_data = PublisherData::make(
-    session,
+    std::move(session),
     publisher,
     node_,
     entity_->node_info(),
     id_,
-    std::move(id),
-    std::move(topic_name),
+    id,
+    topic_name,
     type_support,
     qos_profile);
   if (pub_data == nullptr) {
@@ -155,11 +156,14 @@ bool NodeData::create_pub_data(
     return false;
   }
 
-  auto insertion = pubs_.insert(std::make_pair(publisher, std::move(pub_data)));
-  if (!insertion.second) {
-    return false;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto insertion = pubs_.insert(std::make_pair(publisher, std::move(pub_data)));
+    return insertion.second;
   }
-  return true;
 }
 
 ///=============================================================================
@@ -209,29 +213,30 @@ bool NodeData::create_sub_data(
   const rmw_qos_profile_t * qos_profile,
   const rmw_subscription_options_t & sub_options)
 {
-  std::lock_guard<std::mutex> lock_guard(mutex_);
-  if (is_shutdown_.load(std::memory_order_acquire)) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "Unable to create SubscriptionData as the NodeData has been shutdown.");
-    return false;
-  }
-
-  if (subs_.count(subscription) > 0) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "SubscriptionData already exists.");
-    return false;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Unable to create SubscriptionData as the NodeData has been shutdown.");
+      return false;
+    }
+    if (subs_.count(subscription) > 0) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "SubscriptionData already exists.");
+      return false;
+    }
   }
 
   auto sub_data = SubscriptionData::make(
-    session,
+    std::move(session),
     std::move(graph_cache),
     node_,
     entity_->node_info(),
     id_,
-    std::move(id),
-    std::move(topic_name),
+    id,
+    topic_name,
     type_support,
     qos_profile,
     sub_options);
@@ -242,11 +247,14 @@ bool NodeData::create_sub_data(
     return false;
   }
 
-  auto insertion = subs_.insert(std::make_pair(subscription, std::move(sub_data)));
-  if (!insertion.second) {
-    return false;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto insertion = subs_.insert(std::make_pair(subscription, std::move(sub_data)));
+    return insertion.second;
   }
-  return true;
 }
 
 ///=============================================================================
@@ -294,29 +302,30 @@ bool NodeData::create_service_data(
   const rosidl_service_type_support_t * type_supports,
   const rmw_qos_profile_t * qos_profile)
 {
-  std::lock_guard<std::mutex> lock_guard(mutex_);
-  if (is_shutdown_.load(std::memory_order_acquire)) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "Unable to create ServiceData as the NodeData has been shutdown.");
-    return false;
-  }
-
-  if (services_.count(service) > 0) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "ServiceData already exists.");
-    return false;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Unable to create ServiceData as the NodeData has been shutdown.");
+      return false;
+    }
+    if (services_.count(service) > 0) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "ServiceData already exists.");
+      return false;
+    }
   }
 
   auto service_data = ServiceData::make(
-    session,
+    std::move(session),
     node_,
     service,
     entity_->node_info(),
     id_,
-    std::move(id),
-    std::move(service_name),
+    id,
+    service_name,
     type_supports,
     qos_profile);
   if (service_data == nullptr) {
@@ -326,11 +335,14 @@ bool NodeData::create_service_data(
     return false;
   }
 
-  auto insertion = services_.insert(std::make_pair(service, std::move(service_data)));
-  if (!insertion.second) {
-    return false;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto insertion = services_.insert(std::make_pair(service, std::move(service_data)));
+    return insertion.second;
   }
-  return true;
 }
 
 ///=============================================================================
@@ -379,29 +391,30 @@ bool NodeData::create_client_data(
   const rosidl_service_type_support_t * type_supports,
   const rmw_qos_profile_t * qos_profile)
 {
-  std::lock_guard<std::mutex> lock_guard(mutex_);
-  if (is_shutdown_.load(std::memory_order_acquire)) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "Unable to create ClientData as the NodeData has been shutdown.");
-    return false;
-  }
-
-  if (clients_.count(client) > 0) {
-    RMW_ZENOH_LOG_ERROR_NAMED(
-      "rmw_zenoh_cpp",
-      "ClientData already exists.");
-    return false;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "Unable to create ClientData as the NodeData has been shutdown.");
+      return false;
+    }
+    if (clients_.count(client) > 0) {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "ClientData already exists.");
+      return false;
+    }
   }
 
   auto client_data = ClientData::make(
-    session,
+    std::move(session),
     node_,
     client,
     entity_->node_info(),
     id_,
-    std::move(id),
-    std::move(service_name),
+    id,
+    service_name,
     type_supports,
     qos_profile);
   if (client_data == nullptr) {
@@ -411,11 +424,14 @@ bool NodeData::create_client_data(
     return false;
   }
 
-  auto insertion = clients_.insert(std::make_pair(client, std::move(client_data)));
-  if (!insertion.second) {
-    return false;
+  {
+    std::lock_guard<std::mutex> lock_guard(mutex_);
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto insertion = clients_.insert(std::make_pair(client, std::move(client_data)));
+    return insertion.second;
   }
-  return true;
 }
 
 ///=============================================================================

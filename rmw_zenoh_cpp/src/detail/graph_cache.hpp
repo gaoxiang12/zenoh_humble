@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -48,6 +49,13 @@ class TopicData;
 using TopicDataPtr = std::shared_ptr<TopicData>;
 class TopicData
 {
+private:
+  class PassKey
+  {
+    friend class TopicData;
+    PassKey() = default;
+  };
+
 public:
   liveliness::TopicInfo info_;
 
@@ -63,9 +71,8 @@ public:
   // Returns nullptr if the entity does not contain topic_info.
   static TopicDataPtr make(liveliness::ConstEntityPtr entity);
 
-private:
-  // Private constructor to force users to rely on make.
-  explicit TopicData(liveliness::ConstEntityPtr entity);
+  // Constructor gated by PassKey so std::make_shared co-locates the control block.
+  TopicData(PassKey, liveliness::ConstEntityPtr entity);
 };
 
 ///=============================================================================
@@ -85,7 +92,7 @@ struct GraphNode
   // Map topic name to TopicTypeMap
   // This uses a map that sort element by name because some parts of the client libraries
   // expect that these are returned in alphabetical order.
-  using TopicMap = std::map<std::string, TopicTypeMap>;
+  using TopicMap = std::map<std::string, TopicTypeMap, std::less<>>;
 
   // Entries for pub/sub.
   TopicMap pubs_ = {};
@@ -194,21 +201,21 @@ private:
 
   // Helper function to update TopicMap within the node the cache for the entire graph.
   void update_topic_maps_for_put(
-    GraphNodePtr graph_node,
-    liveliness::ConstEntityPtr entity);
+    const GraphNodePtr & graph_node,
+    const liveliness::ConstEntityPtr & entity);
 
   void update_topic_map_for_put(
     GraphNode::TopicMap & topic_map,
-    liveliness::ConstEntityPtr entity,
+    const liveliness::ConstEntityPtr & entity,
     bool report_events = false);
 
   void update_topic_maps_for_del(
-    GraphNodePtr graph_node,
-    liveliness::ConstEntityPtr entity);
+    const GraphNodePtr & graph_node,
+    const liveliness::ConstEntityPtr & entity);
 
   void update_topic_map_for_del(
     GraphNode::TopicMap & topic_map,
-    liveliness::ConstEntityPtr entity,
+    const liveliness::ConstEntityPtr & entity,
     bool report_events = false);
 
   void remove_topic_map_from_cache(
@@ -219,16 +226,16 @@ private:
   bool is_entity_local(const liveliness::Entity & entity) const;
 
   void update_event_counters(
-    liveliness::ConstEntityPtr entity,
+    const liveliness::ConstEntityPtr & entity,
     const rmw_zenoh_event_type_t event_id,
     int32_t change);
 
   void handle_matched_events_for_put(
-    liveliness::ConstEntityPtr entity,
+    const liveliness::ConstEntityPtr & entity,
     const GraphNode::TopicQoSMap & topic_qos_map);
 
   void handle_matched_events_for_del(
-    liveliness::ConstEntityPtr entity,
+    const liveliness::ConstEntityPtr & entity,
     const GraphNode::TopicQoSMap & topic_qos_map);
 
   std::string zid_str_;
@@ -285,8 +292,8 @@ private:
     std::unordered_map<rmw_zenoh_event_type_t, int32_t>> unregistered_event_changes_;
   std::mutex events_mutex_;
 
-  // Mutex to lock before modifying the members above.
-  mutable std::mutex graph_mutex_;
+  // Shared mutex to lock before reading (shared) or modifying (unique) the graph above.
+  mutable std::shared_mutex graph_mutex_;
 };
 }  // namespace rmw_zenoh_cpp
 

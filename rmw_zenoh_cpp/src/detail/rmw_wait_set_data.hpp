@@ -16,6 +16,7 @@
 #define DETAIL__RMW_WAIT_SET_DATA_HPP_
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <vector>
@@ -53,7 +54,7 @@ struct rmw_wait_set_data_t
   std::condition_variable condition_variable;
   std::mutex condition_mutex;
 
-  bool triggered{false};
+  std::atomic<bool> triggered{false};
 
   rmw_context_t * context;
 };
@@ -114,11 +115,19 @@ public:
 private:
   static void notify_one_ws(rmw_wait_set_data_t * ws)
   {
+    // Wait sets are only reset to false when detached between rmw_wait() calls,
+    // so once true while attached we can skip both the mutex and notify_one().
+    if (ws->triggered.load(std::memory_order_acquire)) {
+      return;
+    }
+    bool was_triggered = false;
     {
       std::lock_guard<std::mutex> wait_set_lock(ws->condition_mutex);
-      ws->triggered = true;
+      was_triggered = ws->triggered.exchange(true, std::memory_order_release);
     }
-    ws->condition_variable.notify_one();
+    if (!was_triggered) {
+      ws->condition_variable.notify_one();
+    }
   }
 
   rmw_wait_set_data_t * primary_{nullptr};

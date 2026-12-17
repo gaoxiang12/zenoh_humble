@@ -31,19 +31,29 @@ void GuardCondition::trigger()
 {
   std::lock_guard<std::mutex> lock(internal_mutex_);
 
-  // the change to hasTriggered_ needs to be mutually exclusive with
-  // rmw_wait() which checks hasTriggered() and decides if wait() needs to
+  // the change to has_triggered_ needs to be mutually exclusive with
+  // rmw_wait() which checks has_triggered_ and decides if wait() needs to
   // be called
-  has_triggered_ = true;
+  has_triggered_.store(true, std::memory_order_release);
 
   wait_set_data_.notify_all();
+}
+
+///=============================================================================
+bool GuardCondition::consume_trigger() noexcept
+{
+  if (!has_triggered_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(internal_mutex_);
+  return has_triggered_.exchange(false, std::memory_order_acq_rel);
 }
 
 ///=============================================================================
 bool GuardCondition::check_and_attach_condition_if_not(rmw_wait_set_data_t * wait_set_data)
 {
   std::lock_guard<std::mutex> lock(internal_mutex_);
-  if (has_triggered_) {
+  if (has_triggered_.load(std::memory_order_relaxed)) {
     return true;
   }
 
@@ -58,11 +68,7 @@ bool GuardCondition::detach_condition_and_is_trigger_set(rmw_wait_set_data_t * w
   std::lock_guard<std::mutex> lock(internal_mutex_);
   wait_set_data_.erase(wait_set_data);
 
-  bool ret = has_triggered_;
-
-  has_triggered_ = false;
-
-  return ret;
+  return has_triggered_.exchange(false, std::memory_order_acq_rel);
 }
 
 }  // namespace rmw_zenoh_cpp

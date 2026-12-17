@@ -16,7 +16,7 @@
 #define DETAIL__EVENT_HPP_
 
 #include <atomic>
-#include <deque>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -54,7 +54,28 @@ enum rmw_zenoh_event_type_t
 /// Helper value to indicate the maximum index of events supported.
 #define ZENOH_EVENT_ID_MAX rmw_zenoh_event_type_t::ZENOH_EVENT_PUBLICATION_MATCHED
 
-rmw_zenoh_event_type_t zenoh_event_from_rmw_event(rmw_event_type_t rmw_event_type);
+inline rmw_zenoh_event_type_t zenoh_event_from_rmw_event(
+  rmw_event_type_t rmw_event_type) noexcept
+{
+  switch (rmw_event_type) {
+    case RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE:
+      return ZENOH_EVENT_REQUESTED_QOS_INCOMPATIBLE;
+    case RMW_EVENT_OFFERED_QOS_INCOMPATIBLE:
+      return ZENOH_EVENT_OFFERED_QOS_INCOMPATIBLE;
+    case RMW_EVENT_MESSAGE_LOST:
+      return ZENOH_EVENT_MESSAGE_LOST;
+    case RMW_EVENT_LIVELINESS_CHANGED:
+      return ZENOH_EVENT_LIVELINESS_CHANGED;
+    case RMW_EVENT_LIVELINESS_LOST:
+      return ZENOH_EVENT_LIVELINESS_LOST;
+    case RMW_EVENT_REQUESTED_DEADLINE_MISSED:
+      return ZENOH_EVENT_REQUESTED_DEADLINE_MISSED;
+    case RMW_EVENT_OFFERED_DEADLINE_MISSED:
+      return ZENOH_EVENT_OFFERED_DEADLINE_MISSED;
+    default:
+      return ZENOH_EVENT_INVALID;
+  }
+}
 
 ///=============================================================================
 /// A struct to store status changes which can be mapped to rmw event statuses.
@@ -85,10 +106,24 @@ public:
   /// @param callback the callback to be set.
   void set_callback(const void * user_data, rmw_event_callback_t callback);
 
-  /// Trigger the user callback.
-  void trigger_callback();
+  /// Trigger the user callback (inlined fast path when no callback is registered).
+  inline void trigger_callback()
+  {
+    if (!has_callback_.load(std::memory_order_acquire)) {
+      unread_count_.fetch_add(1, std::memory_order_seq_cst);
+      if (!has_callback_.load(std::memory_order_seq_cst)) {
+        return;
+      }
+      trigger_callback_pending_slow();
+      return;
+    }
+    trigger_callback_active_slow();
+  }
 
 private:
+  void trigger_callback_pending_slow();
+  void trigger_callback_active_slow();
+
   std::mutex event_mutex_;
   /// User callback that can be set via set_callback().
   rmw_event_callback_t callback_ {nullptr};
@@ -104,6 +139,8 @@ private:
 class EventsManager
 {
 public:
+  static_assert(ZENOH_EVENT_ID_MAX < 32, "changed_mask_ must hold all event IDs");
+
   /// @brief  Set the callback to be triggered when the relevant event is triggered.
   /// @param event_id the id of the event
   /// @param callback the callback to trigger for this event.
@@ -124,8 +161,15 @@ public:
     rmw_zenoh_event_type_t event_id,
     int32_t current_count_change);
 
+  /// @brief Lock-free check whether an event has unread changes.
+  bool has_event(rmw_zenoh_event_type_t event_id) const noexcept
+  {
+    return event_id <= ZENOH_EVENT_ID_MAX &&
+           (changed_mask_.load(std::memory_order_acquire) & (uint32_t{1} << event_id)) != 0;
+  }
+
   /// @brief Attach the condition variable provided by rmw_wait.
-  /// @param condition_variable to attach.
+  /// @param wait_set_data to attach.
   bool queue_has_data_and_attach_condition_if_not(
     rmw_zenoh_event_type_t event_id,
     rmw_wait_set_data_t * wait_set_data);
@@ -136,18 +180,12 @@ public:
     rmw_wait_set_data_t * wait_set_data);
 
 private:
-  /// @brief Trigger the callback for an event.
-  /// @param event_id the event id whose callback should be triggered.
-  void trigger_event_callback(rmw_zenoh_event_type_t event_id);
-
-  /// Notify once event is added to an event queue.
-  void notify_event(rmw_zenoh_event_type_t event_id);
-
-  /// Mutex to lock when read/writing members.
+  /// Single mutex protecting event statuses, callbacks, and attached wait sets
+  /// so status updates and wait-set attach/detach cannot race.
   mutable std::mutex event_mutex_;
-  /// Mutex to lock for event_condition.
-  mutable std::mutex event_condition_mutex_;
-  /// Condition variable to attach for event notifications.
+  /// Bitmask mirroring event_statuses_[id].changed for lock-free rmw_wait pre-scans.
+  std::atomic<uint32_t> changed_mask_{0};
+  /// Condition variables to attach for event notifications.
   WaitSetDataSet wait_set_data_[ZENOH_EVENT_ID_MAX + 1];
 
   rmw_event_callback_t event_callback_[ZENOH_EVENT_ID_MAX + 1] {nullptr};

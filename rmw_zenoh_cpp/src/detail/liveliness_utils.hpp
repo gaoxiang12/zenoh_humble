@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -141,40 +142,40 @@ public:
 
   // Get the zenoh session id as a string. This is not unique as entities
   // created within the same session, will have the same ids.
-  std::string zid() const;
+  const std::string & zid() const noexcept {return zid_;}
 
   // Get the id of the node of this entity.
-  std::string nid() const;
+  const std::string & nid() const noexcept {return nid_;}
 
   // Get the id of the entity local to a zenoh session.
   // Use gid_hash() to retrieve a globally unique id.
-  std::string id() const;
+  const std::string & id() const noexcept {return id_;}
 
   // Interim method to get a globally unique id for this entity which is the hash of the keyexpr.
-  std::size_t gid_hash() const;
+  std::size_t gid_hash() const noexcept {return gid_hash_;}
 
   /// Get the entity type.
-  EntityType type() const;
+  EntityType type() const noexcept {return type_;}
 
-  std::string node_namespace() const;
+  const std::string & node_namespace() const noexcept {return node_info_.ns_;}
 
-  std::string node_name() const;
+  const std::string & node_name() const noexcept {return node_info_.name_;}
 
-  std::string node_enclave() const;
+  const std::string & node_enclave() const noexcept {return node_info_.enclave_;}
 
   /// Get the NodeInfo.
-  NodeInfo node_info() const;
+  const NodeInfo & node_info() const noexcept {return node_info_;}
 
   /// Get the immutable TopicInfo owned by this Entity, if present.
-  const std::optional<TopicInfo> & topic_info() const;
+  const std::optional<TopicInfo> & topic_info() const noexcept {return topic_info_;}
 
   /// Get the liveliness keyexpr for this entity.
-  std::string liveliness_keyexpr() const;
+  const std::string & liveliness_keyexpr() const noexcept {return liveliness_keyexpr_;}
 
   // Two entities are equal if their gid_hash are equal.
-  bool operator==(const Entity & other) const;
+  bool operator==(const Entity & other) const noexcept {return other.gid_hash_ == gid_hash_;}
 
-  std::array<uint8_t, 16> copy_gid() const;
+  std::array<uint8_t, 16> copy_gid() const noexcept {return gid_;}
 
 private:
   Entity(
@@ -183,7 +184,8 @@ private:
     std::string id,
     EntityType type,
     NodeInfo node_info,
-    std::optional<TopicInfo> topic_info);
+    std::optional<TopicInfo> topic_info,
+    std::string prebuilt_keyexpr = {});
 
   std::string zid_;
   std::string nid_;
@@ -230,13 +232,30 @@ std::string demangle_name(const std::string & input);
  */
 std::string qos_to_keyexpr(const rmw_qos_profile_t & qos);
 
+/// Return true if the ZID segment (index 2) of a liveliness keyexpr equals `zid`.
+/// Performs zero heap allocations.
+bool keyexpr_matches_zid(std::string_view keyexpr, std::string_view zid) noexcept;
+
 ///=============================================================================
 /// Convert a rmw_qos_profile_t from a keyexpr. Return std::nullopt if invalid.
 std::optional<rmw_qos_profile_t> keyexpr_to_qos(std::string_view keyexpr);
 }  // namespace liveliness
 
 ///=============================================================================
-size_t hash_gid(const std::array<uint8_t, 16> & gid);
+inline size_t hash_gid(const std::array<uint8_t, 16> & gid) noexcept
+{
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  std::memcpy(&lo, gid.data(), sizeof(lo));
+  std::memcpy(&hi, gid.data() + sizeof(lo), sizeof(hi));
+  uint64_t h = lo ^ (hi * 0x9e3779b97f4a7c15ULL);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return static_cast<size_t>(h);
+}
 }  // namespace rmw_zenoh_cpp
 
 ///=============================================================================

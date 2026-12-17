@@ -16,6 +16,7 @@
 #ifndef DETAIL__GUARD_CONDITION_HPP_
 #define DETAIL__GUARD_CONDITION_HPP_
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 
@@ -29,8 +30,16 @@ class GuardCondition final
 public:
   GuardCondition();
 
-  // Sets has_triggered_ to true and calls notify_one() on condition_variable_ if set.
+  // Sets has_triggered_ to true and notifies attached wait sets.
   void trigger();
+
+  bool is_triggered() const noexcept
+  {
+    return has_triggered_.load(std::memory_order_acquire);
+  }
+
+  // Consume trigger without detaching (lock-free when not triggered).
+  bool consume_trigger() noexcept;
 
   bool check_and_attach_condition_if_not(rmw_wait_set_data_t * wait_set_data);
 
@@ -38,7 +47,7 @@ public:
 
 private:
   mutable std::mutex internal_mutex_;
-  bool has_triggered_;
+  std::atomic<bool> has_triggered_{false};
   WaitSetDataSet wait_set_data_;
 };
 }  // namespace rmw_zenoh_cpp

@@ -23,17 +23,19 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "cdr.hpp"
-#include "rmw_context_impl_s.hpp"
-#include "message_type_support.hpp"
 #include "logging_macros.hpp"
+#include "message_type_support.hpp"
 #include "qos.hpp"
+#include "rmw_context_impl_s.hpp"
+#include "zenoh_config.hpp"
 #include "zenoh_utils.hpp"
 
 #include "rcpputils/scope_exit.hpp"
@@ -105,6 +107,7 @@ std::shared_ptr<PublisherData> PublisherData::make(
   // Set congestion_control to BLOCK if appropriate.
   auto pub_opts = zenoh::Session::PublisherOptions::create_default();
   pub_opts.congestion_control = Z_CONGESTION_CONTROL_DROP;
+  pub_opts.is_express = zenoh_enable_express();
   if (adapted_qos_profile.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE) {
     pub_opts.reliability = Z_RELIABILITY_RELIABLE;
     if (adapted_qos_profile.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL) {
@@ -124,14 +127,10 @@ std::shared_ptr<PublisherData> PublisherData::make(
     using AdvancedPublisherOptions = zenoh::ext::SessionExt::AdvancedPublisherOptions;
     using SampleMissDetectionOptions = AdvancedPublisherOptions::SampleMissDetectionOptions;
     auto adv_pub_opts = AdvancedPublisherOptions::create_default();
-    // Allow this publisher to be detected through liveliness.
     adv_pub_opts.publisher_detection = true;
     adv_pub_opts.cache = AdvancedPublisherOptions::CacheOptions::create_default();
     adv_pub_opts.cache->max_samples = adapted_qos_profile.depth;
     if (adapted_qos_profile.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE) {
-      // If RELIABLE + TRANSIENT_LOCAL activate sample miss detection for subscriber
-      // to detect missed samples and retrieve those from the Publisher cache.
-      // HeartbeatSporadic is used to prevent excessive background traffic.
       adv_pub_opts.sample_miss_detection = SampleMissDetectionOptions{};
       adv_pub_opts.sample_miss_detection->heartbeat =
         SampleMissDetectionOptions::HeartbeatSporadic{
@@ -179,9 +178,8 @@ std::shared_ptr<PublisherData> PublisherData::make(
 #endif
   }
 
-  std::string liveliness_keyexpr = entity->liveliness_keyexpr();
   auto token = session->liveliness_declare_token(
-    zenoh::KeyExpr(liveliness_keyexpr),
+    zenoh::KeyExpr(entity->liveliness_keyexpr()),
     zenoh::Session::LivelinessDeclarationOptions::create_default(),
     &result);
   if (result != Z_OK) {
@@ -191,24 +189,24 @@ std::shared_ptr<PublisherData> PublisherData::make(
     return nullptr;
   }
 
-  return std::shared_ptr<PublisherData>(
-    new PublisherData{
-      rmw_publisher,
-      node,
-      std::move(entity),
-      std::move(session),
-      std::move(pub),
-      std::move(matching_listener),
-      std::move(matching_state),
-      std::move(token),
-      is_transient_local,
-      type_support->data,
-      std::move(message_type_support)
-    });
+  return std::make_shared<PublisherData>(
+    PassKey{},
+    rmw_publisher,
+    node,
+    std::move(entity),
+    std::move(session),
+    std::move(pub),
+    std::move(matching_listener),
+    std::move(matching_state),
+    std::move(token),
+    is_transient_local,
+    type_support->data,
+    std::move(message_type_support));
 }
 
 ///=============================================================================
 PublisherData::PublisherData(
+  PassKey,
   const rmw_publisher_t * const rmw_publisher,
   const rmw_node_t * rmw_node,
   std::shared_ptr<liveliness::Entity> entity,
@@ -220,9 +218,11 @@ PublisherData::PublisherData(
   bool is_transient_local,
   const void * type_support_impl,
   std::unique_ptr<MessageTypeSupport> type_support)
-: rmw_publisher_(rmw_publisher),
+: is_shutdown_(false),
+  rmw_publisher_(rmw_publisher),
   rmw_node_(rmw_node),
   entity_(std::move(entity)),
+  attachment_template_(AttachmentData::make_template(entity_->copy_gid())),
   sess_(std::move(sess)),
   pub_(std::move(pub)),
   matching_state_(std::move(matching_state)),
@@ -231,16 +231,52 @@ PublisherData::PublisherData(
   is_transient_local_(is_transient_local),
   type_support_impl_(type_support_impl),
   type_support_(std::move(type_support)),
-  sequence_number_(1),
-  is_shutdown_(false)
+  sequence_number_(1)
 {
   if (rmw_node_ != nullptr && rmw_node_->context != nullptr &&
     rmw_node_->context->impl != nullptr)
   {
     auto * context_impl = static_cast<rmw_context_impl_s *>(rmw_node_->context->impl);
-    shm_ = context_impl->shm().get();
+    shm_ = context_impl->shm();
     buffer_pool_ = context_impl->serialization_buffer_pool();
     graph_cache_ = context_impl->graph_cache();
+    // Both typed and serialized publishes use these resources. Keep the wire type,
+    // discovery, and QoS unchanged. Compressed previews use the ordinary pools.
+    const std::string_view type_name(type_support_->get_name());
+    if (type_name == "sensor_msgs::msg::dds_::Image_" ||
+      type_name == "sensor_msgs__msg::dds_::Image_")
+    {
+      if (const size_t bytes = zenoh_image_pool_size()) {
+        if (shm_) {
+          image_shm_pool_ = std::make_unique<ImageShmPool>(bytes, shm_->init_eager);
+          // Overflow goes to the allocator, never evict other topics' cached buffers.
+          buffer_pool_.reset();
+        } else {
+          buffer_pool_ = std::make_shared<BufferPool>(bytes);
+        }
+      }
+    }
+  }
+}
+
+///=============================================================================
+bool PublisherData::try_enter_io() noexcept
+{
+  const size_t prev = in_flight_.fetch_add(1, std::memory_order_acquire);
+  if ((prev & kShutdownBit) != 0) {
+    leave_io();
+    return false;
+  }
+  return true;
+}
+
+///=============================================================================
+void PublisherData::leave_io() noexcept
+{
+  const size_t prev = in_flight_.fetch_sub(1, std::memory_order_release);
+  if (prev == (kShutdownBit | 1)) {
+    std::lock_guard<std::mutex> lock(shutdown_mutex_);
+    shutdown_cv_.notify_all();
   }
 }
 
@@ -249,6 +285,15 @@ std::optional<zenoh::ZShmMut> PublisherData::try_allocate_shm(ShmContext * shm, 
 {
   if (shm == nullptr || size == 0 || size < shm->msgsize_threshold) {
     return std::nullopt;
+  }
+  if (image_shm_pool_) {
+    auto frame = image_shm_pool_->allocate(size);
+    if (!frame) {
+      RMW_ZENOH_LOG_DEBUG_NAMED(
+        "rmw_zenoh_cpp", "Image SHM pool cannot fit %zu bytes on %s, using heap.",
+        size, entity_->topic_info()->name_.c_str());
+    }
+    return frame;
   }
   if (shm->has_cached_provider()) {
     auto buf = shm->allocate_cached(size);
@@ -259,18 +304,14 @@ std::optional<zenoh::ZShmMut> PublisherData::try_allocate_shm(ShmContext * shm, 
     return buf;
   }
 
-  std::shared_ptr<zenoh::Session> local_sess;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (is_shutdown_.load(std::memory_order_relaxed)) {
-      return std::nullopt;
-    }
-    local_sess = sess_;
-  }
-  if (local_sess == nullptr) {
+  if (!try_enter_io()) {
     return std::nullopt;
   }
-  auto buf = shm->allocate(*local_sess, size);
+  auto guard = rcpputils::make_scope_exit([this]() {leave_io();});
+  if (sess_ == nullptr) {
+    return std::nullopt;
+  }
+  auto buf = shm->allocate(*sess_, size);
   if (!buf.has_value()) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp", "Failed to allocate a SHM buffer, fallback to non-SHM");
@@ -281,34 +322,39 @@ std::optional<zenoh::ZShmMut> PublisherData::try_allocate_shm(ShmContext * shm, 
 ///=============================================================================
 rmw_ret_t PublisherData::put_payload(zenoh::Bytes && payload, const void * trace_msg)
 {
-  const int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
-  zenoh::ZResult result = Z_OK;
-
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (is_shutdown_.load(std::memory_order_relaxed)) {
-      RMW_SET_ERROR_MSG("Unable to publish as the publisher has been shutdown.");
-      return RMW_RET_ERROR;
-    }
-
-    zenoh::Bytes attachment = rmw_zenoh_cpp::AttachmentData(
-      sequence_number_++, source_timestamp, entity_->copy_gid()).serialize_to_zbytes();
-
-    TRACEPOINT(rmw_publish, trace_msg);
-    if (auto * plain_pub = std::get_if<zenoh::Publisher>(&pub_)) {
-      auto opts = zenoh::Publisher::PutOptions::create_default();
-      opts.attachment = std::move(attachment);
-      plain_pub->put(std::move(payload), std::move(opts), &result);
-    } else if (auto * adv_pub = std::get_if<zenoh::ext::AdvancedPublisher>(&pub_)) {
-      auto opts = zenoh::ext::AdvancedPublisher::PutOptions::create_default();
-      opts.put_options.attachment = std::move(attachment);
-      adv_pub->put(std::move(payload), std::move(opts), &result);
-    } else {
-      RMW_SET_ERROR_MSG("Unable to publish as the publisher has been shutdown.");
-      return RMW_RET_ERROR;
-    }
+  if (!try_enter_io()) {
+    RMW_SET_ERROR_MSG("Unable to publish as the publisher has been shutdown.");
+    return RMW_RET_ERROR;
   }
 
+  const int64_t seq = static_cast<int64_t>(
+    sequence_number_.fetch_add(1, std::memory_order_relaxed));
+  const int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
+  zenoh::Bytes attachment = AttachmentData::serialize_from_template(
+    attachment_template_, seq, source_timestamp);
+
+  (void)trace_msg;
+  TRACEPOINT(rmw_publish, trace_msg);
+
+  zenoh::ZResult result = Z_OK;
+  bool valid_pub = true;
+  if (auto * plain_pub = std::get_if<zenoh::Publisher>(&pub_)) {
+    auto opts = zenoh::Publisher::PutOptions::create_default();
+    opts.attachment = std::move(attachment);
+    plain_pub->put(std::move(payload), std::move(opts), &result);
+  } else if (auto * adv_pub = std::get_if<zenoh::ext::AdvancedPublisher>(&pub_)) {
+    auto opts = zenoh::ext::AdvancedPublisher::PutOptions::create_default();
+    opts.put_options.attachment = std::move(attachment);
+    adv_pub->put(std::move(payload), std::move(opts), &result);
+  } else {
+    valid_pub = false;
+  }
+  leave_io();
+
+  if (!valid_pub) {
+    RMW_SET_ERROR_MSG("Unable to publish as the publisher has been shutdown.");
+    return RMW_RET_ERROR;
+  }
   if (result != Z_OK) {
     if (result == Z_ESESSION_CLOSED) {
       RMW_ZENOH_LOG_WARN_NAMED(
@@ -337,16 +383,35 @@ rmw_ret_t PublisherData::publish(
     return RMW_RET_OK;
   }
 
-  // Estimate serialized size and allocate/serialize outside mutex_.
-  const size_t max_data_length = type_support_->get_estimated_serialized_size(
+  // Exact CDR length is computed once for both plain (cached) and non-plain messages.
+  const size_t exact_data_length = type_support_->get_estimated_serialized_size(
     ros_message,
     type_support_impl_);
 
-  uint8_t * msg_bytes = nullptr;
-  size_t buf_length = max_data_length;
-  rcutils_allocator_t * allocator = &rmw_node_->context->options.allocator;
-
+  // Try direct serialization into SHM when above threshold.
   std::optional<zenoh::ZShmMut> shm_buf = std::nullopt;
+  if (shm != nullptr && exact_data_length >= shm->msgsize_threshold) {
+    shm_buf = try_allocate_shm(shm, exact_data_length);
+  }
+
+  // Small-message stack-buffer fast path: avoid BufferPool shard + FFI drop overhead.
+  if (!shm_buf.has_value() && exact_data_length <= kSmallMessageStackThreshold) {
+    alignas(8) uint8_t stack_buf[kSmallMessageStackThreshold];
+    eprosima::fastcdr::FastBuffer fastbuffer(
+      reinterpret_cast<char *>(stack_buf), exact_data_length);
+    rmw_zenoh_cpp::Cdr ser(fastbuffer);
+    if (!type_support_->serialize_ros_message(ros_message, ser.get_cdr(), type_support_impl_)) {
+      RMW_SET_ERROR_MSG("could not serialize ROS message");
+      return RMW_RET_ERROR;
+    }
+    const size_t data_length = ser.get_serialized_data_length();
+    zenoh::Bytes payload = make_zbytes_copy(stack_buf, data_length);
+    return put_payload(std::move(payload), ros_message);
+  }
+
+  uint8_t * msg_bytes = nullptr;
+  size_t buf_length = exact_data_length;
+  rcutils_allocator_t * allocator = &rmw_node_->context->options.allocator;
   std::optional<BufferPool::Buffer> pool_buf = std::nullopt;
 
   auto always_free_msg_bytes = rcpputils::make_scope_exit(
@@ -363,26 +428,17 @@ rmw_ret_t PublisherData::publish(
       }
     });
 
-  // Get memory from SHM buffer if available. Use exact CDR length when allocating SHM
-  // because zenoh-c 1.10.1 does not expose a truncate API on ZShmMut.
-  if (shm != nullptr && max_data_length >= shm->msgsize_threshold) {
-    const size_t shm_size = type_support_->get_exact_serialized_size(
-      ros_message, type_support_impl_);
-    shm_buf = try_allocate_shm(shm, shm_size);
-    if (shm_buf.has_value()) {
-      msg_bytes = reinterpret_cast<uint8_t *>(shm_buf->data());
-      buf_length = shm_buf->len();
-    }
-  }
-
-  if (!shm_buf.has_value()) {
+  if (shm_buf.has_value()) {
+    msg_bytes = reinterpret_cast<uint8_t *>(shm_buf->data());
+    buf_length = shm_buf->len();
+  } else {
     if (buffer_pool_ != nullptr) {
-      pool_buf = buffer_pool_->allocate(max_data_length);
+      pool_buf = buffer_pool_->allocate(exact_data_length);
     }
     if (pool_buf.has_value() && pool_buf->data != nullptr) {
       msg_bytes = pool_buf->data;
     } else {
-      void * data = allocator->allocate(max_data_length, allocator->state);
+      void * data = allocator->allocate(exact_data_length, allocator->state);
       RMW_CHECK_FOR_NULL_WITH_MSG(
         data, "failed to allocate serialization buffer", return RMW_RET_BAD_ALLOC);
       msg_bytes = static_cast<uint8_t *>(data);
@@ -416,7 +472,6 @@ rmw_ret_t PublisherData::publish(
   } else {
     payload = make_zbytes_from_allocator(msg_bytes, data_length, allocator);
   }
-  // Ownership has been transferred to zenoh::Bytes (or returned to pool/allocator on empty/error).
   always_free_msg_bytes.cancel();
 
   return put_payload(std::move(payload), ros_message);
@@ -449,22 +504,174 @@ rmw_ret_t PublisherData::publish_serialized_message(
     if (shm_buf.has_value()) {
       std::memcpy(shm_buf->data(), serialized_message->buffer, data_length);
       payload = zenoh::Bytes(std::move(*shm_buf));
+    } else if (data_length <= kSmallMessageStackThreshold) {
+      payload = make_zbytes_copy(serialized_message->buffer, data_length);
     } else if (buffer_pool_ != nullptr) {
       auto pool_buf = buffer_pool_->allocate(data_length);
       if (pool_buf.has_value() && pool_buf->data != nullptr) {
         std::memcpy(pool_buf->data, serialized_message->buffer, data_length);
         payload = buffer_pool_->make_zbytes(*pool_buf, data_length);
       } else {
-        ::z_bytes_copy_from_buf(
-          zenoh::interop::as_owned_c_ptr(payload), serialized_message->buffer, data_length);
+        payload = make_zbytes_copy(serialized_message->buffer, data_length);
       }
     } else {
-      ::z_bytes_copy_from_buf(
-        zenoh::interop::as_owned_c_ptr(payload), serialized_message->buffer, data_length);
+      payload = make_zbytes_copy(serialized_message->buffer, data_length);
     }
   }
 
   return put_payload(std::move(payload), serialized_message);
+}
+
+///=============================================================================
+bool PublisherData::can_loan_messages() const noexcept
+{
+  return type_support_ != nullptr && type_support_->is_plain();
+}
+
+///=============================================================================
+bool PublisherData::store_loaned(LoanedEntry && entry)
+{
+  std::lock_guard<std::mutex> lock(loan_mutex_);
+  for (auto & slot : loaned_inline_) {
+    if (!slot.has_value()) {
+      slot.emplace(std::move(entry));
+      return true;
+    }
+  }
+  void * key = entry.ptr;
+  return loaned_overflow_.emplace(key, std::move(entry)).second;
+}
+
+///=============================================================================
+std::optional<PublisherData::LoanedEntry> PublisherData::take_loaned(void * ptr)
+{
+  std::lock_guard<std::mutex> lock(loan_mutex_);
+  for (auto & slot : loaned_inline_) {
+    if (slot.has_value() && slot->ptr == ptr) {
+      LoanedEntry entry = std::move(*slot);
+      slot.reset();
+      return entry;
+    }
+  }
+  auto it = loaned_overflow_.find(ptr);
+  if (it == loaned_overflow_.end()) {
+    return std::nullopt;
+  }
+  LoanedEntry entry = std::move(it->second);
+  loaned_overflow_.erase(it);
+  return entry;
+}
+
+///=============================================================================
+void PublisherData::release_loaned(LoanedEntry && entry) noexcept
+{
+  if (entry.shm.has_value()) {
+    entry.shm.reset();
+  } else if (entry.pool.has_value() && entry.pool->data != nullptr && buffer_pool_ != nullptr) {
+    buffer_pool_->deallocate(*entry.pool);
+  } else if (entry.heap != nullptr) {
+    ::operator delete(entry.heap, std::align_val_t(8));
+  }
+}
+
+///=============================================================================
+rmw_ret_t PublisherData::borrow_loaned_message(void ** ros_message)
+{
+  if (!can_loan_messages()) {
+    return RMW_RET_UNSUPPORTED;
+  }
+  if (is_shutdown_.load(std::memory_order_acquire)) {
+    RMW_SET_ERROR_MSG("Unable to borrow loaned message as the publisher has been shutdown.");
+    return RMW_RET_ERROR;
+  }
+
+  const size_t padded_size = type_support_->padded_plain_data_size();
+  LoanedEntry entry;
+  entry.size = padded_size;
+
+  if (shm_ != nullptr) {
+    entry.shm = shm_->allocate_aligned_for_loan(padded_size);
+    if (entry.shm.has_value()) {
+      entry.ptr = entry.shm->data();
+    }
+  }
+  if (entry.ptr == nullptr && buffer_pool_ != nullptr) {
+    entry.pool = buffer_pool_->allocate(padded_size);
+    if (entry.pool.has_value() && entry.pool->data != nullptr) {
+      entry.ptr = entry.pool->data;
+    }
+  }
+  if (entry.ptr == nullptr) {
+    entry.heap = static_cast<uint8_t *>(
+      ::operator new(padded_size, std::align_val_t(8), std::nothrow));
+    if (entry.heap == nullptr) {
+      RMW_SET_ERROR_MSG("failed to allocate loaned message buffer");
+      return RMW_RET_BAD_ALLOC;
+    }
+    entry.ptr = entry.heap;
+  }
+
+  // Zero-initialize so plain ROS 2 messages start in a deterministic state
+  // (rclcpp::LoanedMessage does not run placement new when middleware loans).
+  std::memset(entry.ptr, 0, padded_size);
+  void * out_ptr = entry.ptr;
+  store_loaned(std::move(entry));
+  *ros_message = out_ptr;
+  return RMW_RET_OK;
+}
+
+///=============================================================================
+rmw_ret_t PublisherData::return_loaned_message(void * loaned_message)
+{
+  if (!can_loan_messages()) {
+    return RMW_RET_UNSUPPORTED;
+  }
+  auto entry = take_loaned(loaned_message);
+  if (!entry.has_value()) {
+    RMW_SET_ERROR_MSG("loaned message pointer does not belong to this publisher");
+    return RMW_RET_ERROR;
+  }
+  release_loaned(std::move(*entry));
+  return RMW_RET_OK;
+}
+
+///=============================================================================
+rmw_ret_t PublisherData::publish_loaned_message(void * loaned_message)
+{
+  if (!can_loan_messages()) {
+    return RMW_RET_UNSUPPORTED;
+  }
+  auto entry = take_loaned(loaned_message);
+  if (!entry.has_value()) {
+    RMW_SET_ERROR_MSG("loaned message pointer does not belong to this publisher");
+    return RMW_RET_ERROR;
+  }
+  if (is_shutdown_.load(std::memory_order_acquire)) {
+    release_loaned(std::move(*entry));
+    RMW_SET_ERROR_MSG("Unable to publish as the publisher has been shutdown.");
+    return RMW_RET_ERROR;
+  }
+  if (!is_transient_local_ && matching_state_ != nullptr &&
+    !matching_state_->matching.load(std::memory_order_acquire))
+  {
+    release_loaned(std::move(*entry));
+    return RMW_RET_OK;
+  }
+
+  zenoh::Bytes data_bytes;
+  if (entry->shm.has_value()) {
+    data_bytes = zenoh::Bytes(std::move(*entry->shm));
+  } else if (entry->pool.has_value() && entry->pool->data != nullptr && buffer_pool_ != nullptr) {
+    data_bytes = buffer_pool_->make_zbytes(*entry->pool, entry->size);
+  } else if (entry->heap != nullptr) {
+    data_bytes = make_zbytes_from_aligned_heap(entry->heap, entry->size);
+  }
+  zenoh::Bytes payload = wrap_plain_loaned_payload(std::move(data_bytes));
+  if (payload.size() == 0) {
+    RMW_SET_ERROR_MSG("failed to wrap loaned message payload");
+    return RMW_RET_ERROR;
+  }
+  return put_payload(std::move(payload), loaned_message);
 }
 
 ///=============================================================================
@@ -487,26 +694,17 @@ std::array<uint8_t, 16> PublisherData::copy_gid() const
 ///=============================================================================
 bool PublisherData::liveliness_is_valid() const
 {
-  // The z_check function is now internal in zenoh-1.0.0 so we assume
-  // the liveliness token is still initialized as long as this entity has
-  // not been shutdown.
   return !is_shutdown_.load(std::memory_order_acquire);
 }
 
 ///=============================================================================
 std::shared_ptr<EventsManager> PublisherData::events_mgr() const
 {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(events_mutex_);
   if (events_mgr_ == nullptr) {
     events_mgr_ = std::make_shared<EventsManager>();
   }
   return events_mgr_;
-}
-
-///=============================================================================
-ShmContext * PublisherData::shm() const
-{
-  return shm_;
 }
 
 ///=============================================================================
@@ -523,35 +721,48 @@ PublisherData::~PublisherData()
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Error destructing publisher /%s.",
-      entity_->topic_info().value().name_.c_str()
-    );
+      entity_->topic_info().value().name_.c_str());
   }
+  std::lock_guard<std::mutex> lock(loan_mutex_);
+  for (auto & slot : loaned_inline_) {
+    if (slot.has_value()) {
+      release_loaned(std::move(*slot));
+      slot.reset();
+    }
+  }
+  for (auto & [_, entry] : loaned_overflow_) {
+    release_loaned(std::move(entry));
+  }
+  loaned_overflow_.clear();
 }
 
 ///=============================================================================
 rmw_ret_t PublisherData::shutdown()
 {
-  std::shared_ptr<zenoh::Session> sess;
-  PubVariant pub;
-  std::optional<zenoh::MatchingListener<void>> matching_listener;
-  std::optional<zenoh::LivelinessToken> token;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (is_shutdown_.load(std::memory_order_relaxed)) {
-      return RMW_RET_OK;
-    }
-    is_shutdown_.store(true, std::memory_order_release);
-    token = std::move(token_);
-    token_.reset();
-    matching_listener = std::move(matching_listener_);
-    matching_listener_.reset();
-    pub = std::move(pub_);
-    pub_.emplace<std::monostate>();
-    sess = std::move(sess_);
+  const size_t prev = in_flight_.fetch_or(kShutdownBit, std::memory_order_acq_rel);
+  if ((prev & kShutdownBit) != 0) {
+    return RMW_RET_OK;
+  }
+  is_shutdown_.store(true, std::memory_order_release);
+
+  // Wait for any concurrent lock-free put_payload() / try_allocate_shm() to exit.
+  if ((prev & ~kShutdownBit) != 0) {
+    std::unique_lock<std::mutex> lock(shutdown_mutex_);
+    shutdown_cv_.wait(
+      lock, [this]() {
+        return (in_flight_.load(std::memory_order_acquire) & ~kShutdownBit) == 0;
+      });
   }
 
+  std::optional<zenoh::LivelinessToken> token = std::move(token_);
+  token_.reset();
+  std::optional<zenoh::MatchingListener<void>> matching_listener = std::move(matching_listener_);
+  matching_listener_.reset();
+  PubVariant pub = std::move(pub_);
+  pub_.emplace<std::monostate>();
+  std::shared_ptr<zenoh::Session> sess = std::move(sess_);
+
   rmw_ret_t ret = RMW_RET_OK;
-  // Unregister this publisher from the ROS graph outside mutex_.
   zenoh::ZResult result = Z_OK;
   if (token.has_value()) {
     std::move(token).value().undeclare(&result);

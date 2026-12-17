@@ -12,44 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <algorithm>
-#include <deque>
-#include <memory>
-#include <mutex>
-#include <stdexcept>
-#include <unordered_map>
-#include <utility>
-
 #include "event.hpp"
 
-#include "logging_macros.hpp"
+#include <algorithm>
+#include <cstdint>
+#include <mutex>
+#include <stdexcept>
+#include <string>
 
 #include "rmw/error_handling.h"
 
 namespace rmw_zenoh_cpp
 {
-rmw_zenoh_event_type_t zenoh_event_from_rmw_event(rmw_event_type_t rmw_event_type)
-{
-  switch (rmw_event_type) {
-    case RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE:
-      return ZENOH_EVENT_REQUESTED_QOS_INCOMPATIBLE;
-    case RMW_EVENT_OFFERED_QOS_INCOMPATIBLE:
-      return ZENOH_EVENT_OFFERED_QOS_INCOMPATIBLE;
-    case RMW_EVENT_MESSAGE_LOST:
-      return ZENOH_EVENT_MESSAGE_LOST;
-    case RMW_EVENT_LIVELINESS_CHANGED:
-      return ZENOH_EVENT_LIVELINESS_CHANGED;
-    case RMW_EVENT_LIVELINESS_LOST:
-      return ZENOH_EVENT_LIVELINESS_LOST;
-    case RMW_EVENT_REQUESTED_DEADLINE_MISSED:
-      return ZENOH_EVENT_REQUESTED_DEADLINE_MISSED;
-    case RMW_EVENT_OFFERED_DEADLINE_MISSED:
-      return ZENOH_EVENT_OFFERED_DEADLINE_MISSED;
-    default:
-      return ZENOH_EVENT_INVALID;
-  }
-}
-
 ///=============================================================================
 rmw_zenoh_event_status_t::rmw_zenoh_event_status_t()
 : total_count(0),
@@ -59,7 +33,6 @@ rmw_zenoh_event_status_t::rmw_zenoh_event_status_t()
   data(std::string()),
   changed(false)
 {
-  // Do nothing.
 }
 
 ///=============================================================================
@@ -85,27 +58,26 @@ void DataCallbackManager::set_callback(
 }
 
 ///=============================================================================
-void DataCallbackManager::trigger_callback()
+void DataCallbackManager::trigger_callback_pending_slow()
 {
-  if (!has_callback_.load(std::memory_order_acquire)) {
-    unread_count_.fetch_add(1, std::memory_order_seq_cst);
-    if (!has_callback_.load(std::memory_order_seq_cst)) {
-      return;
-    }
-    std::lock_guard<std::mutex> lock_mutex(event_mutex_);
-    if (callback_ != nullptr) {
-      const size_t pending = unread_count_.exchange(0, std::memory_order_acq_rel);
-      if (pending > 0) {
-        callback_(user_data_, pending);
-      }
-    }
-    return;
-  }
-
-  // Trigger the user provided event callback if available.
   std::lock_guard<std::mutex> lock_mutex(event_mutex_);
   if (callback_ != nullptr) {
     const size_t pending = unread_count_.exchange(0, std::memory_order_acq_rel);
+    if (pending > 0) {
+      callback_(user_data_, pending);
+    }
+  }
+}
+
+///=============================================================================
+void DataCallbackManager::trigger_callback_active_slow()
+{
+  std::lock_guard<std::mutex> lock_mutex(event_mutex_);
+  if (callback_ != nullptr) {
+    size_t pending = 0;
+    if (unread_count_.load(std::memory_order_relaxed) != 0) {
+      pending = unread_count_.exchange(0, std::memory_order_acq_rel);
+    }
     callback_(user_data_, pending + 1);
   } else {
     unread_count_.fetch_add(1, std::memory_order_relaxed);
@@ -126,39 +98,20 @@ void EventsManager::event_set_callback(
     return;
   }
 
-  std::lock_guard<std::mutex> lock(event_mutex_);
-
-  // Set the user callback data
-  event_callback_[event_id] = callback;
-  event_data_[event_id] = user_data;
-
-  if (callback && event_unread_count_[event_id]) {
-    // Push events happened before having assigned a callback
-    callback(user_data, event_unread_count_[event_id]);
-    event_unread_count_[event_id] = 0;
-  }
-  return;
-}
-
-///=============================================================================
-void EventsManager::trigger_event_callback(rmw_zenoh_event_type_t event_id)
-{
-  if (event_id > ZENOH_EVENT_ID_MAX) {
-    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
-      "RMW Zenoh is not correctly configured to handle rmw_zenoh_event_type_t [%d]. "
-      "Report this bug.",
-      event_id);
-    return;
+  size_t pending = 0;
+  {
+    std::lock_guard<std::mutex> lock(event_mutex_);
+    event_callback_[event_id] = callback;
+    event_data_[event_id] = user_data;
+    if (callback && event_unread_count_[event_id] > 0) {
+      pending = event_unread_count_[event_id];
+      event_unread_count_[event_id] = 0;
+    }
   }
 
-  std::lock_guard<std::mutex> lock(event_mutex_);
-
-  if (event_callback_[event_id] != nullptr) {
-    event_callback_[event_id](event_data_[event_id], 1);
-  } else {
-    ++event_unread_count_[event_id];
+  if (callback && pending > 0) {
+    callback(user_data, pending);
   }
-  return;
 }
 
 ///=============================================================================
@@ -174,11 +127,11 @@ rmw_zenoh_event_status_t EventsManager::take_event_status(
   }
 
   std::lock_guard<std::mutex> lock(event_mutex_);
-  // Create a copy to return before resetting counters.
   auto ret = event_statuses_[event_id];
   event_statuses_[event_id].current_count_change = 0;
   event_statuses_[event_id].total_count_change = 0;
   event_statuses_[event_id].changed = false;
+  changed_mask_.fetch_and(~(uint32_t{1} << event_id), std::memory_order_release);
   return ret;
 }
 
@@ -195,6 +148,8 @@ void EventsManager::update_event_status(
     return;
   }
 
+  rmw_event_callback_t cb = nullptr;
+  const void * cb_data = nullptr;
   {
     std::lock_guard<std::mutex> lock(event_mutex_);
     rmw_zenoh_event_status_t & status_to_update = event_statuses_[event_id];
@@ -203,11 +158,21 @@ void EventsManager::update_event_status(
     status_to_update.current_count += current_count_change;
     status_to_update.current_count_change += current_count_change;
     status_to_update.changed = true;
+    changed_mask_.fetch_or(uint32_t{1} << event_id, std::memory_order_release);
+
+    if (event_callback_[event_id] != nullptr) {
+      cb = event_callback_[event_id];
+      cb_data = event_data_[event_id];
+    } else {
+      ++event_unread_count_[event_id];
+    }
+    wait_set_data_[event_id].notify_all();
   }
 
-  // Since we updated data, trigger event callback and guard condition if they are available
-  trigger_event_callback(event_id);
-  notify_event(event_id);
+  // Invoke callback outside event_mutex_ to prevent re-entrant deadlocks.
+  if (cb != nullptr) {
+    cb(cb_data, 1);
+  }
 }
 
 ///=============================================================================
@@ -223,7 +188,7 @@ bool EventsManager::queue_has_data_and_attach_condition_if_not(
     return false;
   }
 
-  std::lock_guard<std::mutex> lock(event_condition_mutex_);
+  std::lock_guard<std::mutex> lock(event_mutex_);
 
   if (event_statuses_[event_id].changed) {
     return true;
@@ -247,25 +212,10 @@ bool EventsManager::detach_condition_and_event_queue_is_empty(
     return true;
   }
 
-  std::lock_guard<std::mutex> lock(event_condition_mutex_);
+  std::lock_guard<std::mutex> lock(event_mutex_);
 
   wait_set_data_[event_id].erase(wait_set_data);
 
   return !event_statuses_[event_id].changed;
-}
-
-///=============================================================================
-void EventsManager::notify_event(rmw_zenoh_event_type_t event_id)
-{
-  if (event_id > ZENOH_EVENT_ID_MAX) {
-    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
-      "RMW Zenoh is not correctly configured to handle rmw_zenoh_event_type_t [%d]. "
-      "Report this bug.",
-      event_id);
-    return;
-  }
-
-  std::lock_guard<std::mutex> lock(event_condition_mutex_);
-  wait_set_data_[event_id].notify_all();
 }
 }  // namespace rmw_zenoh_cpp

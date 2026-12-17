@@ -15,20 +15,42 @@
 #ifndef DETAIL__CDR_HPP_
 #define DETAIL__CDR_HPP_
 
+#include <cstddef>
+
 #include "fastcdr/Cdr.h"
 #include "fastcdr/FastBuffer.h"
+#include "fastcdr/config.h"
 
-// A wrapper class to paper over the differences between Fast-CDR v1 and Fast-CDR v2
+// A wrapper class to paper over the differences between Fast-CDR v1 and Fast-CDR v2.
+// Defined inline so callers avoid cross-TU overhead even when LTO is disabled.
 namespace rmw_zenoh_cpp
 {
 class Cdr final
 {
 public:
-  explicit Cdr(eprosima::fastcdr::FastBuffer & fastbuffer);
+  explicit Cdr(eprosima::fastcdr::FastBuffer & fastbuffer)
+#if FASTCDR_VERSION_MAJOR == 1
+  : cdr_(fastbuffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN, eprosima::fastcdr::Cdr::DDS_CDR)
+#else
+  : cdr_(fastbuffer, eprosima::fastcdr::Cdr::DEFAULT_ENDIAN,
+      eprosima::fastcdr::CdrVersion::DDS_CDR)
+#endif
+  {
+  }
 
-  eprosima::fastcdr::Cdr & get_cdr();
+  eprosima::fastcdr::Cdr & get_cdr() noexcept
+  {
+    return cdr_;
+  }
 
-  size_t get_serialized_data_length() const;
+  size_t get_serialized_data_length() const
+  {
+#if FASTCDR_VERSION_MAJOR == 1
+    return cdr_.getSerializedDataLength();
+#else
+    return cdr_.get_serialized_data_length();
+#endif
+  }
 
 private:
   eprosima::fastcdr::Cdr cdr_;

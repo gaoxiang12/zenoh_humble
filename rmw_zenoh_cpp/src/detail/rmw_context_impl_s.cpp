@@ -43,9 +43,9 @@
 #include "rmw/error_handling.h"
 #include "zenoh_utils.hpp"
 
-// Megabytes of SHM to reserve.
-// TODO(clalancette): Make this configurable, or get it from the configuration
-#define SHM_BUFFER_SIZE_MB 10
+// Zenoh config key for SHM initialization mode ("lazy" or "init")
+static const char * CONFIG_KEY_SHM_MODE =
+  "transport/shared_memory/mode";
 
 // Zenoh config key for SHM transport optimization enabled
 // When SHM is enabled, rmw_zenoh will use the same SHM segment
@@ -67,16 +67,30 @@ static const char * CONFIG_KEY_SHM_THRESHOLD_SIZE =
 // "this" ptr by reference.
 class rmw_context_impl_s::Data final : public std::enable_shared_from_this<Data>
 {
+private:
+  class PassKey
+  {
+    friend class Data;
+    PassKey() = default;
+  };
+
 public:
-  // Make a shared_ptr of Data.
+  // Make a shared_ptr of Data (single allocation with PassKey).
   static std::shared_ptr<Data> make(
     std::size_t domain_id,
     const std::string & enclave)
   {
-    auto data = std::shared_ptr<Data>(new Data(domain_id, enclave));
+    auto data = std::make_shared<Data>(PassKey{}, domain_id, enclave);
     data->init();
     return data;
   }
+
+  Data(
+    PassKey,
+    std::size_t domain_id,
+    const std::string & enclave)
+  : Data(domain_id, enclave)
+  {}
 
   // Shutdown the Zenoh session.
   rmw_ret_t shutdown()
@@ -115,14 +129,19 @@ public:
     // zenoh::ZException out of rmw_shutdown(). Zenoh marks the session closed before the
     // part that can time out, and we drop our reference below, so the shutdown has still
     // happened and we return RMW_RET_OK; otherwise rcl would not invalidate the context.
-    session_->close(zenoh::Session::SessionCloseOptions::create_default(), &result);
-    if (result != Z_OK) {
-      RMW_ZENOH_LOG_ERROR_NAMED(
-        "rmw_zenoh_cpp",
-        "Failed to close the Zenoh session (it may have timed out); dropping it anyway.");
+    std::shared_ptr<zenoh::Session> sess;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      sess = std::move(session_);
     }
-
-    session_.reset();
+    if (sess != nullptr) {
+      sess->close(zenoh::Session::SessionCloseOptions::create_default(), &result);
+      if (result != Z_OK) {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp",
+          "Failed to close the Zenoh session (it may have timed out); dropping it anyway.");
+      }
+    }
 
     return RMW_RET_OK;
   }
@@ -134,6 +153,7 @@ public:
 
   const std::shared_ptr<zenoh::Session> session() const
   {
+    std::lock_guard<std::mutex> lock(mutex_);
     return session_;
   }
 
@@ -159,7 +179,11 @@ public:
 
   bool session_is_valid() const
   {
-    return !session_->is_closed();
+    if (is_shutdown_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto sess = session();
+    return sess != nullptr && !sess->is_closed();
   }
 
   std::shared_ptr<rmw_zenoh_cpp::GraphCache> graph_cache()
@@ -177,14 +201,16 @@ public:
     const std::string & ns,
     const std::string & node_name)
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (nodes_.count(node) > 0) {
-      // Node already exists.
-      return false;
+    std::shared_ptr<zenoh::Session> local_sess;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (nodes_.count(node) > 0) {
+        return false;
+      }
+      local_sess = session_;
     }
 
-    // Check that the Zenoh session is still valid.
-    if (!session_is_valid()) {
+    if (local_sess == nullptr || local_sess->is_closed()) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",
         "Unable to create NodeData as Zenoh session is invalid.");
@@ -194,22 +220,23 @@ public:
     auto node_data = rmw_zenoh_cpp::NodeData::make(
       node,
       this->get_next_entity_id(),
-      session(),
+      std::move(local_sess),
       domain_id_,
       ns,
       node_name,
       enclave_);
     if (node_data == nullptr) {
-      // Error already handled.
       return false;
     }
 
-    auto node_insertion = nodes_.insert(std::make_pair(node, std::move(node_data)));
-    if (!node_insertion.second) {
-      return false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (is_shutdown_.load(std::memory_order_acquire) || session_ == nullptr) {
+        return false;
+      }
+      auto node_insertion = nodes_.insert(std::make_pair(node, std::move(node_data)));
+      return node_insertion.second;
     }
-
-    return true;
   }
 
   std::shared_ptr<rmw_zenoh_cpp::NodeData> get_node_data(const rmw_node_t * const node)
@@ -224,30 +251,47 @@ public:
 
   void delete_node_data(const rmw_node_t * const node)
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    nodes_.erase(node);
+    std::shared_ptr<rmw_zenoh_cpp::NodeData> removed;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = nodes_.find(node);
+      if (it == nodes_.end()) {
+        return;
+      }
+      removed = std::move(it->second);
+      nodes_.erase(it);
+    }
+    // Destroy NodeData (and undeclare its liveliness token) outside mutex_.
   }
 
-  void update_graph_cache(zenoh::SampleKind kind, std::string_view keystr)
+  bool apply_graph_update(zenoh::SampleKind kind, std::string_view keystr)
   {
     switch (kind) {
       case zenoh::SampleKind::Z_SAMPLE_KIND_PUT:
         graph_cache_->parse_put(keystr);
-        break;
+        return true;
       case zenoh::SampleKind::Z_SAMPLE_KIND_DELETE:
         graph_cache_->parse_del(keystr);
-        break;
+        return true;
       default:
-        return;
+        return false;
     }
+  }
 
-    // Trigger the ROS graph guard condition.
+  void notify_graph_guard_condition()
+  {
     rmw_ret_t rmw_ret = rmw_trigger_guard_condition(graph_guard_condition_.get());
     if (RMW_RET_OK != rmw_ret) {
       RMW_ZENOH_LOG_WARN_NAMED(
         "rmw_zenoh_cpp",
-        "[update_graph_cache] Unable to trigger graph guard condition."
-      );
+        "[update_graph_cache] Unable to trigger graph guard condition.");
+    }
+  }
+
+  void update_graph_cache(zenoh::SampleKind kind, std::string_view keystr)
+  {
+    if (apply_graph_update(kind, keystr)) {
+      notify_graph_guard_condition();
     }
   }
 
@@ -308,8 +352,9 @@ private:
 
     // Get shm configuration.
     bool shm_enabled = false;
+    bool shm_init_eager = false;
     std::size_t shm_pool_size = 0;
-    std::size_t msgsize_threshold = 512;
+    std::size_t msgsize_threshold = 4096;
     {
       // Check is transport/shared_memory/enabled == true in Zenoh config
       std::string shm_enabled_val = config.value().get(Z_CONFIG_SHARED_MEMORY_KEY, &result);
@@ -326,6 +371,10 @@ private:
       // When SHM is enabled, rmw_zenoh will use the same SHM segment than created for
       // transport_optimization. Hence, we force transport_optimization to be enabled.
       if (shm_enabled) {
+        std::string shm_mode_val = config.value().get(CONFIG_KEY_SHM_MODE, &result);
+        if (result == Z_OK && (shm_mode_val == "\"init\"" || shm_mode_val == "init")) {
+          shm_init_eager = true;
+        }
         std::string transport_optim_enabled_val =
           config.value().get(CONFIG_KEY_SHM_TRANSPORT_OPTIM_ENABLED, &result);
         if (result == Z_OK) {
@@ -479,13 +528,15 @@ private:
     if (shm_enabled) {
       RMW_ZENOH_LOG_DEBUG_NAMED(
         "rmw_zenoh_cpp",
-        "SHM is enabled - allocated size: %d - msg size threshold: %d",
+        "SHM is enabled - allocated size: %zu - msg size threshold: %zu",
         shm_pool_size,
         msgsize_threshold);
 
       shm_ = std::make_shared<rmw_zenoh_cpp::ShmContext>(
-        msgsize_threshold
-      );
+        msgsize_threshold, shm_pool_size, shm_init_eager);
+      if (shm_init_eager) {
+        shm_->get_shm_provider(*session_, true);
+      }
     } else {
       RMW_ZENOH_LOG_DEBUG_NAMED("rmw_zenoh_cpp", "SHM is disabled");
     }
@@ -567,13 +618,21 @@ private:
       }
     }
 
-    std::lock_guard<std::mutex> lock(graph_init_mutex_);
-    for (const auto & [kind, keystr] : pending_graph_events_) {
-      update_graph_cache(kind, keystr);
+    bool replayed_any = false;
+    {
+      std::lock_guard<std::mutex> lock(graph_init_mutex_);
+      for (const auto & [kind, keystr] : pending_graph_events_) {
+        if (apply_graph_update(kind, keystr)) {
+          replayed_any = true;
+        }
+      }
+      pending_graph_events_.clear();
+      pending_graph_events_.shrink_to_fit();
+      graph_initialized_.store(true, std::memory_order_release);
     }
-    pending_graph_events_.clear();
-    pending_graph_events_.shrink_to_fit();
-    graph_initialized_.store(true, std::memory_order_release);
+    if (replayed_any) {
+      notify_graph_guard_condition();
+    }
   }
 
   // Mutex to lock when accessing members.

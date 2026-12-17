@@ -23,23 +23,21 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 #include <zenoh.hxx>
 
 #include "attachment_helpers.hpp"
 #include "cdr.hpp"
-#include "rmw_context_impl_s.hpp"
-#include "message_type_support.hpp"
 #include "logging_macros.hpp"
 #include "qos.hpp"
+#include "rmw_context_impl_s.hpp"
+#include "zenoh_config.hpp"
 
 #include "rcpputils/scope_exit.hpp"
 
 #include "rmw/error_handling.h"
-#include "rmw/get_topic_endpoint_info.h"
 #include "rmw/impl/cpp/macros.hpp"
 
 namespace rmw_zenoh_cpp
@@ -56,7 +54,6 @@ std::shared_ptr<ServiceData> ServiceData::make(
   const rosidl_service_type_support_t * type_support,
   const rmw_qos_profile_t * qos_profile)
 {
-  // Adapt any 'best available' QoS options
   rmw_qos_profile_t adapted_qos_profile = *qos_profile;
   rmw_ret_t ret = QoS::get().best_available_qos(
     nullptr, nullptr, &adapted_qos_profile, nullptr);
@@ -73,9 +70,6 @@ std::shared_ptr<ServiceData> ServiceData::make(
   auto request_type_support = std::make_unique<RequestTypeSupport>(service_members);
   auto response_type_support = std::make_unique<ResponseTypeSupport>(service_members);
 
-  // Note: Service request/response types will contain a suffix Request_ or Response_.
-  // We remove the suffix when appending the type to the liveliness tokens for
-  // better reusability within GraphCache.
   std::string service_type = response_type_support->get_name();
   size_t suffix_substring_position = service_type.rfind("Response_");
   if (std::string::npos != suffix_substring_position) {
@@ -88,8 +82,6 @@ std::shared_ptr<ServiceData> ServiceData::make(
     return nullptr;
   }
 
-  // Humble doesn't support type hash, but we leave it in place as a constant so we don't have to
-  // change the graph and liveliness token code.
   const char * type_hash_c_str = "TypeHashNotSupported";
 
   std::size_t domain_id = node_info.domain_id_;
@@ -114,27 +106,24 @@ std::shared_ptr<ServiceData> ServiceData::make(
     return nullptr;
   }
 
-  zenoh::ZResult result;
-  std::string keyexpr_string = entity->topic_info()->topic_keyexpr_;
-  auto keyexpr = zenoh::KeyExpr(std::move(keyexpr_string), true, &result);
+  zenoh::ZResult result = Z_OK;
+  auto keyexpr = zenoh::KeyExpr(entity->topic_info()->topic_keyexpr_, true, &result);
   if (result != Z_OK) {
     RMW_SET_ERROR_MSG("unable to create zenoh keyexpr.");
     return nullptr;
   }
 
-  auto service_data = std::shared_ptr<ServiceData>(
-    new ServiceData{
-      node,
-      rmw_service,
-      std::move(entity),
-      session,
-      std::move(keyexpr),
-      request_members,
-      response_members,
-      std::move(request_type_support),
-      std::move(response_type_support)
-    });
-
+  auto service_data = std::make_shared<ServiceData>(
+    PassKey{},
+    node,
+    rmw_service,
+    std::move(entity),
+    session,
+    std::move(keyexpr),
+    request_members,
+    response_members,
+    std::move(request_type_support),
+    std::move(response_type_support));
 
   zenoh::Session::QueryableOptions qable_options =
     zenoh::Session::QueryableOptions::create_default();
@@ -144,16 +133,17 @@ std::shared_ptr<ServiceData> ServiceData::make(
   service_data->qable_ = session->declare_queryable(
     service_data->keyexpr_,
     [data_wp](const zenoh::Query & query) {
-      auto sub_data = data_wp.lock();
-      if (sub_data == nullptr) {
+      auto srv_data = data_wp.lock();
+      if (srv_data == nullptr) {
+        const std::string_view ke = query.get_keyexpr().as_string_view();
         RMW_ZENOH_LOG_ERROR_NAMED(
           "rmw_zenoh_cpp",
-          "Unable to obtain ServiceData from data for %s.",
-          std::string(query.get_keyexpr().as_string_view()).c_str());
+          "Unable to obtain ServiceData from data for %.*s.",
+          static_cast<int>(ke.size()), ke.data());
         return;
       }
 
-      sub_data->add_new_query(std::make_unique<ZenohQuery>(query, get_system_time_in_ns()));
+      srv_data->add_new_query(ZenohQuery(query, get_system_time_in_ns()));
     },
     zenoh::closures::none,
     std::move(qable_options),
@@ -163,9 +153,8 @@ std::shared_ptr<ServiceData> ServiceData::make(
     return nullptr;
   }
 
-  std::string liveliness_keyexpr = service_data->entity_->liveliness_keyexpr();
   service_data->token_ = session->liveliness_declare_token(
-    zenoh::KeyExpr(liveliness_keyexpr),
+    zenoh::KeyExpr(service_data->entity_->liveliness_keyexpr()),
     zenoh::Session::LivelinessDeclarationOptions::create_default(),
     &result);
   if (result != Z_OK) {
@@ -180,6 +169,7 @@ std::shared_ptr<ServiceData> ServiceData::make(
 
 ///=============================================================================
 ServiceData::ServiceData(
+  PassKey,
   const rmw_node_t * rmw_node,
   const rmw_service_t * rmw_service,
   std::shared_ptr<liveliness::Entity> entity,
@@ -198,14 +188,92 @@ ServiceData::ServiceData(
   response_type_support_impl_(response_type_support_impl),
   request_type_support_(std::move(request_type_support)),
   response_type_support_(std::move(response_type_support)),
+  is_express_(zenoh_enable_express()),
+  query_queue_(
+    entity_->topic_info()->qos_.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL,
+    entity_->topic_info()->qos_.depth),
   is_shutdown_(false)
 {
   if (rmw_node_ != nullptr && rmw_node_->context != nullptr &&
     rmw_node_->context->impl != nullptr)
   {
     auto * context_impl = static_cast<rmw_context_impl_s *>(rmw_node_->context->impl);
+    shm_ = context_impl->shm();
+    shm_rpc_enabled_ = (shm_ != nullptr) && zenoh_enable_shm_rpc();
     buffer_pool_ = context_impl->serialization_buffer_pool();
   }
+}
+
+///=============================================================================
+bool ServiceData::insert_in_flight(size_t gid_hash, int64_t seq, ZenohQuery && query)
+{
+  InlineQuerySlot * free_slot = nullptr;
+  for (auto & slot : inline_queries_) {
+    if (slot.query.has_value()) {
+      if (slot.gid_hash == gid_hash && slot.seq == seq) {
+        return false;
+      }
+    } else if (free_slot == nullptr) {
+      free_slot = &slot;
+    }
+  }
+  const RequestKey key{gid_hash, seq};
+  if (!overflow_queries_.empty() && overflow_queries_.find(key) != overflow_queries_.end()) {
+    return false;
+  }
+  if (free_slot != nullptr) {
+    free_slot->gid_hash = gid_hash;
+    free_slot->seq = seq;
+    free_slot->query.emplace(std::move(query));
+    return true;
+  }
+  return overflow_queries_.try_emplace(key, std::move(query)).second;
+}
+
+///=============================================================================
+bool ServiceData::take_in_flight(
+  size_t gid_hash, int64_t seq, std::optional<ZenohQuery> & out)
+{
+  for (auto & slot : inline_queries_) {
+    if (slot.query.has_value() && slot.gid_hash == gid_hash && slot.seq == seq) {
+      out.emplace(std::move(*slot.query));
+      slot.query.reset();
+      return true;
+    }
+  }
+  if (overflow_queries_.empty()) {
+    return false;
+  }
+  auto it = overflow_queries_.find(RequestKey{gid_hash, seq});
+  if (it == overflow_queries_.end()) {
+    return false;
+  }
+  out.emplace(std::move(it->second));
+  overflow_queries_.erase(it);
+  return true;
+}
+
+///=============================================================================
+std::optional<zenoh::ZShmMut> ServiceData::try_allocate_shm(size_t size)
+{
+  if (!shm_rpc_enabled_ || shm_ == nullptr || size == 0 || size < shm_->msgsize_threshold) {
+    return std::nullopt;
+  }
+  if (shm_->has_cached_provider()) {
+    return shm_->allocate_cached(size);
+  }
+  std::shared_ptr<zenoh::Session> local_sess;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (is_shutdown_.load(std::memory_order_relaxed)) {
+      return std::nullopt;
+    }
+    local_sess = sess_;
+  }
+  if (local_sess == nullptr) {
+    return std::nullopt;
+  }
+  return shm_->allocate(*local_sess, size);
 }
 
 ///=============================================================================
@@ -217,44 +285,31 @@ const liveliness::TopicInfo & ServiceData::topic_info() const
 ///=============================================================================
 bool ServiceData::liveliness_is_valid() const
 {
-  // The z_check function is now internal in zenoh-1.0.0 so we assume
-  // the liveliness token is still initialized as long as this entity has
-  // not been shutdown.
   return !is_shutdown_.load(std::memory_order_acquire);
 }
 
 ///=============================================================================
-void ServiceData::add_new_query(std::unique_ptr<ZenohQuery> query)
+void ServiceData::add_new_query(ZenohQuery && query)
 {
-  // Declared before lock so evicted query payload is destroyed outside mutex_.
-  std::unique_ptr<ZenohQuery> evicted;
+  std::optional<ZenohQuery> evicted;
   std::unique_lock<std::mutex> lock(mutex_);
   if (is_shutdown_.load(std::memory_order_acquire)) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
-      "Request from client will be ignored since the service is shutdown."
-    );
+      "Request from client will be ignored since the service is shutdown.");
     return;
   }
-  const rmw_qos_profile_t adapted_qos_profile =
-    entity_->topic_info().value().qos_;
-  if (adapted_qos_profile.history != RMW_QOS_POLICY_HISTORY_KEEP_ALL &&
-    query_queue_.size() >= adapted_qos_profile.depth &&
-    !query_queue_.empty())
-  {
-    // Log warning if message is discarded due to hitting the queue depth
+  const rmw_qos_profile_t & adapted_qos_profile = entity_->topic_info().value().qos_;
+  if (query_queue_.push_back(std::move(query), evicted)) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Query queue depth of %ld reached, discarding oldest Query "
+      "Query queue depth of %zu reached, discarding oldest Query "
       "for service '%s'",
       adapted_qos_profile.depth,
       entity_->topic_info().value().name_.c_str());
-    evicted = std::move(query_queue_.front());
-    query_queue_.pop_front();
   }
-  query_queue_.emplace_back(std::move(query));
+  has_data_.store(true, std::memory_order_release);
 
-  // Notify wait sets under mutex_, then trigger user callback without holding mutex_.
   wait_set_data_.notify_all();
   lock.unlock();
   data_callback_mgr_.trigger_callback();
@@ -267,21 +322,46 @@ rmw_ret_t ServiceData::take_request(
   bool * taken)
 {
   *taken = false;
+  if (!has_data_.load(std::memory_order_acquire)) {
+    return RMW_RET_OK;
+  }
 
-  std::unique_ptr<ZenohQuery> query;
+  std::optional<ZenohQuery> query;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (is_shutdown_.load(std::memory_order_acquire) || query_queue_.empty()) {
-      // This tells rcl that the check for a new message was done, but no messages have come in yet.
       return RMW_RET_OK;
     }
-    query = std::move(query_queue_.front());
-    query_queue_.pop_front();
+    query_queue_.pop_front(query);
+    if (query_queue_.empty()) {
+      has_data_.store(false, std::memory_order_release);
+    }
   }
 
   const zenoh::Query & loaned_query = query->get_query();
 
-  // DESERIALIZE MESSAGE ========================================================
+  // Validate and parse attachment before deserializing the payload.
+  auto raw_attachment = loaned_query.get_attachment();
+  if (!raw_attachment.has_value()) {
+    RMW_ZENOH_LOG_DEBUG_NAMED(
+      "rmw_zenoh_cpp",
+      "ServiceData take_request attachment is empty");
+    return RMW_RET_ERROR;
+  }
+  AttachmentData attachment;
+  if (!AttachmentData::try_parse(raw_attachment.value().get(), attachment)) {
+    RMW_SET_ERROR_MSG("Invalid attachment in service request");
+    return RMW_RET_ERROR;
+  }
+  if (attachment.sequence_number() < 0) {
+    RMW_SET_ERROR_MSG("Failed to get sequence_number from client call attachment");
+    return RMW_RET_ERROR;
+  }
+  if (attachment.source_timestamp() < 0) {
+    RMW_SET_ERROR_MSG("Failed to get source_timestamp from client call attachment");
+    return RMW_RET_ERROR;
+  }
+
   auto payload = loaned_query.get_payload();
   if (!payload.has_value()) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
@@ -290,9 +370,8 @@ rmw_ret_t ServiceData::take_request(
     return RMW_RET_ERROR;
   }
 
-  std::vector<uint8_t> payload_scratch;
   const auto [payload_ptr, payload_size] = borrowed_payload_view(
-    payload.value().get(), payload_scratch);
+    payload.value().get(), thread_local_deser_scratch());
   if (payload_ptr == nullptr || payload_size == 0) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
@@ -301,8 +380,6 @@ rmw_ret_t ServiceData::take_request(
   }
   eprosima::fastcdr::FastBuffer fastbuffer(
     reinterpret_cast<char *>(const_cast<uint8_t *>(payload_ptr)), payload_size);
-
-  // Object that serializes the data
   Cdr deser(fastbuffer);
   if (!request_type_support_->deserialize_ros_message(
       deser.get_cdr(),
@@ -313,52 +390,23 @@ rmw_ret_t ServiceData::take_request(
     return RMW_RET_ERROR;
   }
 
-  // Fill in the request header.
-  // Get the sequence_number out of the attachment
-  if (!loaned_query.get_attachment().has_value()) {
-    RMW_ZENOH_LOG_DEBUG_NAMED(
-      "rmw_zenoh_cpp",
-      "ServiceData take_request attachment is empty");
-    return RMW_RET_ERROR;
-  }
-
-  rmw_zenoh_cpp::AttachmentData attachment(std::move(
-      loaned_query.get_attachment().value().get()));
-
   request_header->request_id.sequence_number = attachment.sequence_number();
-  if (request_header->request_id.sequence_number < 0) {
-    RMW_SET_ERROR_MSG("Failed to get sequence_number from client call attachment");
-    return RMW_RET_ERROR;
-  }
-
-  std::array<uint8_t, 16> writer_guid = attachment.copy_gid();
-  memcpy(request_header->request_id.writer_guid, writer_guid.data(), 16);
-
+  std::memcpy(request_header->request_id.writer_guid, attachment.gid().data(), 16);
   request_header->source_timestamp = attachment.source_timestamp();
-  if (request_header->source_timestamp < 0) {
-    RMW_SET_ERROR_MSG("Failed to get source_timestamp from client call attachment");
-    return RMW_RET_ERROR;
-  }
   request_header->received_timestamp = query->get_received_timestamp();
 
-  // Add this query to the map, so that rmw_send_response can quickly look it up later.
-  const size_t hash = rmw_zenoh_cpp::hash_gid(writer_guid);
+  const size_t hash = rmw_zenoh_cpp::hash_gid(attachment.gid());
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (is_shutdown_.load(std::memory_order_acquire)) {
       return RMW_RET_OK;
     }
-    auto [it, _] = sequence_to_query_map_.try_emplace(hash);
-    auto [qit, inserted] = it->second.try_emplace(
-      request_header->request_id.sequence_number, std::move(query));
-    (void)qit;
-    if (!inserted) {
+    if (!insert_in_flight(hash, attachment.sequence_number(), std::move(*query))) {
       RMW_SET_ERROR_MSG("duplicate sequence number in the map");
       return RMW_RET_ERROR;
     }
   }
   *taken = true;
-
   return RMW_RET_OK;
 }
 
@@ -370,8 +418,7 @@ rmw_ret_t ServiceData::send_response(
   if (is_shutdown_.load(std::memory_order_acquire)) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
-      "Unable to send response as the service is shutdown."
-    );
+      "Unable to send response as the service is shutdown.");
     return RMW_RET_OK;
   }
 
@@ -379,86 +426,102 @@ rmw_ret_t ServiceData::send_response(
   std::memcpy(writer_guid.data(), request_id->writer_guid, 16);
   const size_t hash = hash_gid(writer_guid);
 
-  std::unique_ptr<ZenohQuery> query;
+  std::optional<ZenohQuery> query;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (is_shutdown_.load(std::memory_order_acquire)) {
       return RMW_RET_OK;
     }
-    auto it = sequence_to_query_map_.find(hash);
-    if (it == sequence_to_query_map_.end()) {
-      // If there is no data associated with this request, the higher layers of
-      // ROS 2 seem to expect that we just silently return with no work.
+    if (!take_in_flight(hash, request_id->sequence_number, query)) {
       return RMW_RET_OK;
-    }
-    auto query_it = it->second.find(request_id->sequence_number);
-    if (query_it == it->second.end()) {
-      return RMW_RET_OK;
-    }
-    query = std::move(query_it->second);
-    it->second.erase(query_it);
-    if (it->second.empty()) {
-      sequence_to_query_map_.erase(it);
     }
   }
+  if (!query.has_value()) {
+    return RMW_RET_OK;
+  }
 
-  // Serialize and reply outside mutex_.
   rcutils_allocator_t * allocator = &(rmw_node_->context->options.allocator);
-  const size_t max_data_length = (
-    response_type_support_->get_estimated_serialized_size(
-      ros_response, response_type_support_impl_));
+  const size_t exact_data_length = response_type_support_->get_estimated_serialized_size(
+    ros_response, response_type_support_impl_);
 
-  uint8_t * response_bytes = nullptr;
-  std::optional<BufferPool::Buffer> pool_buf;
-  if (buffer_pool_ != nullptr) {
-    pool_buf = buffer_pool_->allocate(max_data_length);
-  }
-  if (pool_buf.has_value() && pool_buf->data != nullptr) {
-    response_bytes = pool_buf->data;
-  } else {
-    response_bytes = static_cast<uint8_t *>(allocator->allocate(
-        max_data_length, allocator->state));
-    if (response_bytes == nullptr) {
-      RMW_SET_ERROR_MSG("failed to allocate response message bytes");
+  std::optional<zenoh::ZShmMut> shm_buf = try_allocate_shm(exact_data_length);
+  zenoh::Bytes payload;
+
+  if (!shm_buf.has_value() && exact_data_length <= kSmallMessageStackThreshold) {
+    alignas(8) uint8_t stack_buf[kSmallMessageStackThreshold];
+    eprosima::fastcdr::FastBuffer fastbuffer(
+      reinterpret_cast<char *>(stack_buf), exact_data_length);
+    rmw_zenoh_cpp::Cdr ser(fastbuffer);
+    if (!response_type_support_->serialize_ros_message(
+        ros_response, ser.get_cdr(), response_type_support_impl_))
+    {
       return RMW_RET_ERROR;
     }
-  }
-  auto free_response_bytes = rcpputils::make_scope_exit(
-    [response_bytes, allocator, &pool_buf, & buffer_pool = buffer_pool_]() {
-      if (pool_buf.has_value() && pool_buf->data != nullptr && buffer_pool != nullptr) {
-        buffer_pool->deallocate(*pool_buf);
-        return;
+    payload = make_zbytes_copy(stack_buf, ser.get_serialized_data_length());
+  } else {
+    uint8_t * response_bytes = nullptr;
+    size_t buf_length = exact_data_length;
+    std::optional<BufferPool::Buffer> pool_buf;
+    if (shm_buf.has_value()) {
+      response_bytes = reinterpret_cast<uint8_t *>(shm_buf->data());
+      buf_length = shm_buf->len();
+    } else {
+      if (buffer_pool_ != nullptr) {
+        pool_buf = buffer_pool_->allocate(exact_data_length);
       }
-      allocator->deallocate(response_bytes, allocator->state);
-    });
+      if (pool_buf.has_value() && pool_buf->data != nullptr) {
+        response_bytes = pool_buf->data;
+      } else {
+        response_bytes = static_cast<uint8_t *>(allocator->allocate(
+            exact_data_length, allocator->state));
+        if (response_bytes == nullptr) {
+          RMW_SET_ERROR_MSG("failed to allocate response message bytes");
+          return RMW_RET_ERROR;
+        }
+      }
+    }
+    auto free_response_bytes = rcpputils::make_scope_exit(
+      [response_bytes, allocator, &shm_buf, &pool_buf, & buffer_pool = buffer_pool_]() {
+        if (shm_buf.has_value()) {
+          return;
+        }
+        if (pool_buf.has_value() && pool_buf->data != nullptr && buffer_pool != nullptr) {
+          buffer_pool->deallocate(*pool_buf);
+          return;
+        }
+        allocator->deallocate(response_bytes, allocator->state);
+      });
 
-  eprosima::fastcdr::FastBuffer fastbuffer(
-    reinterpret_cast<char *>(response_bytes), max_data_length);
-  rmw_zenoh_cpp::Cdr ser(fastbuffer);
-  if (!response_type_support_->serialize_ros_message(
-      ros_response,
-      ser.get_cdr(),
-      response_type_support_impl_))
-  {
-    return RMW_RET_ERROR;
+    eprosima::fastcdr::FastBuffer fastbuffer(
+      reinterpret_cast<char *>(response_bytes), buf_length);
+    rmw_zenoh_cpp::Cdr ser(fastbuffer);
+    if (!response_type_support_->serialize_ros_message(
+        ros_response, ser.get_cdr(), response_type_support_impl_))
+    {
+      return RMW_RET_ERROR;
+    }
+    const size_t data_length = ser.get_serialized_data_length();
+    if (shm_buf.has_value()) {
+      if (data_length < shm_buf->len()) {
+        std::memset(response_bytes + data_length, 0, shm_buf->len() - data_length);
+      }
+      payload = zenoh::Bytes(std::move(*shm_buf));
+    } else if (pool_buf.has_value() && pool_buf->data != nullptr) {
+      payload = buffer_pool_->make_zbytes(*pool_buf, data_length);
+    } else {
+      payload = make_zbytes_from_allocator(response_bytes, data_length, allocator);
+    }
+    free_response_bytes.cancel();
   }
-  const size_t data_length = ser.get_serialized_data_length();
 
   const zenoh::Query & loaned_query = query->get_query();
   zenoh::Query::ReplyOptions options = zenoh::Query::ReplyOptions::create_default();
+  options.is_express = is_express_;
   const int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
   options.attachment = rmw_zenoh_cpp::AttachmentData(
     request_id->sequence_number, source_timestamp, writer_guid).serialize_to_zbytes();
 
-  zenoh::Bytes payload;
-  if (pool_buf.has_value() && pool_buf->data != nullptr) {
-    payload = buffer_pool_->make_zbytes(*pool_buf, data_length);
-  } else {
-    payload = make_zbytes_from_allocator(response_bytes, data_length, allocator);
-  }
-  free_response_bytes.cancel();
-
-  zenoh::ZResult result;
+  zenoh::ZResult result = Z_OK;
   loaned_query.reply(keyexpr_, std::move(payload), std::move(options), &result);
   if (result != Z_OK) {
     RMW_SET_ERROR_MSG("unable to reply");
@@ -476,8 +539,7 @@ ServiceData::~ServiceData()
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Error destructing service /%s.",
-      entity_->topic_info().value().name_.c_str()
-    );
+      entity_->topic_info().value().name_.c_str());
   }
 }
 
@@ -486,7 +548,6 @@ void ServiceData::set_on_new_request_callback(
   rmw_event_callback_t callback,
   const void * user_data)
 {
-  // No mutex_ here: data_callback_mgr_ has its own synchronization.
   data_callback_mgr_.set_callback(user_data, std::move(callback));
 }
 
@@ -495,11 +556,10 @@ bool ServiceData::queue_has_data_and_attach_condition_if_not(
   rmw_wait_set_data_t * wait_set_data)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!query_queue_.empty()) {
+  if (!is_shutdown_.load(std::memory_order_acquire) && !query_queue_.empty()) {
     return true;
   }
   wait_set_data_.insert(wait_set_data);
-
   return false;
 }
 
@@ -508,26 +568,35 @@ bool ServiceData::detach_condition_and_queue_is_empty(rmw_wait_set_data_t * wait
 {
   std::lock_guard<std::mutex> lock(mutex_);
   wait_set_data_.erase(wait_set_data);
-
-  return query_queue_.empty();
+  return is_shutdown_.load(std::memory_order_acquire) || query_queue_.empty();
 }
 
 ///=============================================================================
 rmw_ret_t ServiceData::shutdown()
 {
   rmw_ret_t ret = RMW_RET_OK;
-  bool expected = false;
-  if (!is_shutdown_.compare_exchange_strong(
-      expected, true, std::memory_order_acq_rel,
-      std::memory_order_relaxed))
+  std::optional<zenoh::LivelinessToken> token;
+  std::optional<zenoh::Queryable<void>> qable;
+  std::shared_ptr<zenoh::Session> sess;
   {
-    return ret;
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool expected = false;
+    if (!is_shutdown_.compare_exchange_strong(
+        expected, true, std::memory_order_acq_rel, std::memory_order_relaxed))
+    {
+      return ret;
+    }
+    has_data_.store(false, std::memory_order_release);
+    token = std::move(token_);
+    token_.reset();
+    qable = std::move(qable_);
+    qable_.reset();
+    sess = std::move(sess_);
   }
 
-  // Unregister this node from the ROS graph.
-  if (token_.has_value()) {
-    zenoh::ZResult result;
-    std::move(token_).value().undeclare(&result);
+  if (token.has_value()) {
+    zenoh::ZResult result = Z_OK;
+    std::move(token).value().undeclare(&result);
     if (result != Z_OK) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",
@@ -536,9 +605,9 @@ rmw_ret_t ServiceData::shutdown()
     }
   }
 
-  if (qable_.has_value()) {
-    zenoh::ZResult result;
-    std::move(qable_).value().undeclare(&result);
+  if (qable.has_value()) {
+    zenoh::ZResult result = Z_OK;
+    std::move(qable).value().undeclare(&result);
     if (result != Z_OK) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",

@@ -15,22 +15,20 @@
 #ifndef DETAIL__RMW_SERVICE_DATA_HPP_
 #define DETAIL__RMW_SERVICE_DATA_HPP_
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 
 #include <zenoh.hxx>
 
 #include "event.hpp"
 #include "liveliness_utils.hpp"
-#include "message_type_support.hpp"
 #include "service_type_support.hpp"
 #include "type_support_common.hpp"
 #include "zenoh_utils.hpp"
@@ -42,12 +40,18 @@
 
 namespace rmw_zenoh_cpp
 {
-
 ///=============================================================================
 class ServiceData final : public std::enable_shared_from_this<ServiceData>
 {
+private:
+  class PassKey
+  {
+    friend class ServiceData;
+    PassKey() = default;
+  };
+
 public:
-  // Make a shared_ptr of ServiceData.
+  // Make a shared_ptr of ServiceData (single allocation with PassKey).
   static std::shared_ptr<ServiceData> make(
     std::shared_ptr<zenoh::Session> session,
     const rmw_node_t * const node,
@@ -59,6 +63,18 @@ public:
     const rosidl_service_type_support_t * type_support,
     const rmw_qos_profile_t * qos_profile);
 
+  ServiceData(
+    PassKey,
+    const rmw_node_t * rmw_node,
+    const rmw_service_t * rmw_service,
+    std::shared_ptr<liveliness::Entity> entity,
+    std::shared_ptr<zenoh::Session> session,
+    zenoh::KeyExpr keyexpr,
+    const void * request_type_support_impl,
+    const void * response_type_support_impl,
+    std::unique_ptr<RequestTypeSupport> request_type_support,
+    std::unique_ptr<ResponseTypeSupport> response_type_support);
+
   // Borrow the immutable TopicInfo owned by this ServiceData's Entity.
   const liveliness::TopicInfo & topic_info() const;
 
@@ -66,7 +82,13 @@ public:
   bool liveliness_is_valid() const;
 
   // Add a new ZenohQuery to the queue.
-  void add_new_query(std::unique_ptr<ZenohQuery> query);
+  void add_new_query(ZenohQuery && query);
+
+  // Lock-free readiness hint for rmw_wait() pre-scans and zero-timeout calls.
+  bool has_data() const noexcept
+  {
+    return has_data_.load(std::memory_order_acquire);
+  }
 
   // Take a ROS service request.
   rmw_ret_t take_request(
@@ -98,63 +120,70 @@ public:
   ~ServiceData();
 
 private:
-  // Constructor.
-  ServiceData(
-    const rmw_node_t * rmw_node,
-    const rmw_service_t * rmw_service,
-    std::shared_ptr<liveliness::Entity> entity,
-    std::shared_ptr<zenoh::Session> session,
-    zenoh::KeyExpr keyexpr,
-    const void * request_type_support_impl,
-    const void * response_type_support_impl,
-    std::unique_ptr<RequestTypeSupport> request_type_support,
-    std::unique_ptr<ResponseTypeSupport> response_type_support);
+  struct RequestKey
+  {
+    size_t gid_hash;
+    int64_t seq;
+    bool operator==(const RequestKey & other) const noexcept
+    {
+      return gid_hash == other.gid_hash && seq == other.seq;
+    }
+  };
+
+  struct RequestKeyHash
+  {
+    size_t operator()(const RequestKey & k) const noexcept
+    {
+      return k.gid_hash ^ (static_cast<size_t>(k.seq) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+
+  struct InlineQuerySlot
+  {
+    size_t gid_hash{0};
+    int64_t seq{0};
+    std::optional<ZenohQuery> query;
+  };
+
+  static constexpr size_t kInlineInFlight = 4;
+
+  bool insert_in_flight(size_t gid_hash, int64_t seq, ZenohQuery && query);
+  bool take_in_flight(size_t gid_hash, int64_t seq, std::optional<ZenohQuery> & out);
+  std::optional<zenoh::ZShmMut> try_allocate_shm(size_t size);
 
   // Internal mutex.
   mutable std::mutex mutex_;
+  // Lock-free mirror of (!is_shutdown_ && !query_queue_.empty()).
+  std::atomic<bool> has_data_{false};
   // The parent node.
   const rmw_node_t * rmw_node_;
   // The rmw service.
   const rmw_service_t * rmw_service_;
   // The Entity generated for the service.
   std::shared_ptr<liveliness::Entity> entity_;
-
-  // A shared session
+  // A shared session.
   std::shared_ptr<zenoh::Session> sess_;
   // An owned keyexpr.
   zenoh::KeyExpr keyexpr_;
   // An owned queryable.
-  // The Queryable *must* exist in order for anything in this ServiceData class,
-  // and hence rmw_zenoh_cpp, to work.
-  // However, zenoh::Queryable does not have an empty constructor,
-  // so just declaring this as a zenoh::Queryable fails to compile.
-  // We work around that by wrapping it in a std::optional, so the std::optional
-  // gets constructed at ServiceData constructor time,
-  // and then we initialize qable_ later. Note that the zenoh-cpp API declare_queryable() throws an
-  // exception if it fails, so this should all be safe to do.
   std::optional<zenoh::Queryable<void>> qable_;
   // Liveliness token for the service.
-  // The token_ *must* exist in order for anything in this ServiceData class,
-  // and hence rmw_zenoh_cpp, to work.
-  // However, zenoh::LivelinessToken does not have an empty constructor,
-  // so just declaring this as a zenoh::LivelinessToken fails to compile.
-  // We work around that by wrapping it in a std::optional, so the std::optional
-  // gets constructed at ServiceData constructor time,
-  // and then we initialize token_ later. Note that the zenoh-cpp API
-  // liveliness_declare_token() throws an exception if it fails, so this should all be safe to do.
   std::optional<zenoh::LivelinessToken> token_;
   // Type support fields.
   const void * request_type_support_impl_;
   const void * response_type_support_impl_;
   std::unique_ptr<RequestTypeSupport> request_type_support_;
   std::unique_ptr<ResponseTypeSupport> response_type_support_;
-  // Cached serialization buffer pool from context.
+  // Cached context-owned resources.
+  std::shared_ptr<ShmContext> shm_;
+  bool shm_rpc_enabled_{false};
+  bool is_express_{false};
   std::shared_ptr<BufferPool> buffer_pool_;
-  // Deque to store the queries in the order they arrive.
-  std::deque<std::unique_ptr<ZenohQuery>> query_queue_;
-  // Map to store the sequence_number (as given by the client) -> ZenohQuery
-  using SequenceToQuery = std::unordered_map<int64_t, std::unique_ptr<ZenohQuery>>;
-  std::unordered_map<size_t, SequenceToQuery> sequence_to_query_map_;
+  // Value-stored queue for incoming queries.
+  BoundedQueue<ZenohQuery> query_queue_;
+  // In-flight requests (4 inline slots, spilling to a flat single-level map).
+  std::array<InlineQuerySlot, kInlineInFlight> inline_queries_;
+  std::unordered_map<RequestKey, ZenohQuery, RequestKeyHash> overflow_queries_;
   // Wait set data.
   WaitSetDataSet wait_set_data_;
   // Data callback manager.

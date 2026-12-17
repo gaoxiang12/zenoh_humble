@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -51,13 +52,11 @@ TopicDataPtr TopicData::make(ConstEntityPtr entity)
     return nullptr;
   }
 
-  std::shared_ptr<TopicData> topic_data(new TopicData{entity});
-
-  return topic_data;
+  return std::make_shared<TopicData>(PassKey{}, std::move(entity));
 }
 
 ///=============================================================================
-TopicData::TopicData(ConstEntityPtr entity)
+TopicData::TopicData(PassKey, ConstEntityPtr entity)
 : info_(entity->topic_info().value()),
   pubs_({}),
   subs_({})
@@ -91,8 +90,8 @@ std::shared_ptr<GraphNode> GraphCache::make_graph_node(const Entity & entity) co
 
 ///=============================================================================
 void GraphCache::update_topic_maps_for_put(
-  GraphNodePtr graph_node,
-  liveliness::ConstEntityPtr entity)
+  const GraphNodePtr & graph_node,
+  const liveliness::ConstEntityPtr & entity)
 {
   if (entity->type() == EntityType::Node) {
     // Nothing to update for a node entity.
@@ -125,11 +124,10 @@ void GraphCache::update_topic_maps_for_put(
 ///=============================================================================
 void GraphCache::update_topic_map_for_put(
   GraphNode::TopicMap & topic_map,
-  liveliness::ConstEntityPtr entity,
+  const liveliness::ConstEntityPtr & entity,
   bool report_events)
 {
-  TopicDataPtr graph_topic_data = TopicData::make(entity);
-  if (graph_topic_data == nullptr) {
+  if (!entity->topic_info().has_value()) {
     // This should not happen as topic_info should be populated for all non-node entities.
     RMW_ZENOH_LOG_WARN_NAMED(
       "rmw_zenoh_cpp",
@@ -140,71 +138,75 @@ void GraphCache::update_topic_map_for_put(
 
   // For the sake of reusing data structures and lookup functions, we treat publishers and
   // clients as equivalent. Similarly, subscriptions and services are equivalent.
+  const liveliness::TopicInfo & topic_info = entity->topic_info().value();
   const bool is_pub = is_entity_pub(*entity);
-  const std::string qos_str = liveliness::qos_to_keyexpr(graph_topic_data->info_.qos_);
-  GraphNode::TopicQoSMap topic_qos_map = {
-    {qos_str, graph_topic_data}};
-  GraphNode::TopicMap::iterator topic_map_it = topic_map.find(graph_topic_data->info_.name_);
+  const std::string qos_str = liveliness::qos_to_keyexpr(topic_info.qos_);
 
-  if (topic_map_it == topic_map.end()) {
-    // First time this topic name is discovered in the topic_map so we insert a TopicTypeMap.
-    GraphNode::TopicTypeMap topic_data_map = {
-      {graph_topic_data->info_.type_, std::move(topic_qos_map)}
-    };
-    topic_map.insert(std::make_pair(graph_topic_data->info_.name_, std::move(topic_data_map)));
-    // We do not need to check for events since this is the first time and entiry for this topic
-    // was added to the topic map.
+  auto [topic_map_it, topic_inserted] = topic_map.try_emplace(topic_info.name_);
+  if (topic_inserted) {
+    // First time this topic name is discovered in the topic_map.
+    TopicDataPtr graph_topic_data = TopicData::make(entity);
+    if (graph_topic_data == nullptr) {
+      topic_map.erase(topic_map_it);
+      return;
+    }
+    topic_map_it->second[topic_info.type_].emplace(qos_str, std::move(graph_topic_data));
+    // We do not need to check for events since this is the first entity for this topic.
     return;
   }
+
   // The topic exists in the topic_map so we check if the type also exists.
-  GraphNode::TopicTypeMap::iterator topic_type_map_it = topic_map_it->second.find(
-    graph_topic_data->info_.type_);
-  if (topic_type_map_it == topic_map_it->second.end()) {
+  auto [topic_type_map_it, type_inserted] = topic_map_it->second.try_emplace(topic_info.type_);
+  if (type_inserted) {
     // First time this topic type is added.
-    topic_map_it->second.insert(
-      std::make_pair(
-        graph_topic_data->info_.type_,
-        std::move(topic_qos_map)));
+    TopicDataPtr graph_topic_data = TopicData::make(entity);
+    if (graph_topic_data == nullptr) {
+      topic_map_it->second.erase(topic_type_map_it);
+      return;
+    }
+    topic_type_map_it->second.emplace(qos_str, std::move(graph_topic_data));
     // TODO(Yadunund) Check for and report an *_INCOMPATIBLE_TYPE events.
     return;
   }
-  // The topic type already exists.
-  if (report_events) {
+
+  // The topic type already exists. Insert or check for duplicate before reporting
+  // matched events so startup replay does not double-count matches.
+  GraphNode::TopicQoSMap & qos_map = topic_type_map_it->second;
+  auto [topic_qos_map_it, qos_inserted] = qos_map.try_emplace(qos_str, nullptr);
+  bool inserted = false;
+  if (qos_inserted) {
+    TopicDataPtr graph_topic_data = TopicData::make(entity);
+    if (graph_topic_data == nullptr) {
+      qos_map.erase(topic_qos_map_it);
+      return;
+    }
+    topic_qos_map_it->second = std::move(graph_topic_data);
+    inserted = true;
+  } else {
+    TopicDataPtr & existing_graph_topic = topic_qos_map_it->second;
+    inserted = is_pub ?
+      existing_graph_topic->pubs_.insert(entity).second :
+      existing_graph_topic->subs_.insert(entity).second;
+  }
+
+  if (report_events && inserted) {
     // With Zenoh, as long as topic name and type match, transport will ensure
     // payloads are received by subs. Hence, we can check for matched events
     // without having to check for any qos compatibilities.
-    this->handle_matched_events_for_put(
-      entity,
-      topic_type_map_it->second);
-  }
-  // We check if an entity with the exact same qos also exists.
-  GraphNode::TopicQoSMap::iterator topic_qos_map_it =
-    topic_type_map_it->second.find(qos_str);
-  if (topic_qos_map_it == topic_type_map_it->second.end()) {
-    // First time this qos is added.
-    // Update cache.
-    topic_type_map_it->second.insert(std::make_pair(qos_str, graph_topic_data));
-  } else {
-    // We have another instance of a pub/sub over the same topic,
-    // type and qos so we increment the counters.
-    TopicDataPtr & existing_graph_topic = topic_qos_map_it->second;
-    if (is_pub) {
-      existing_graph_topic->pubs_.insert(entity);
-    } else {
-      existing_graph_topic->subs_.insert(entity);
-    }
+    this->handle_matched_events_for_put(entity, qos_map);
   }
 }
 
 ///=============================================================================
 void GraphCache::handle_matched_events_for_put(
-  liveliness::ConstEntityPtr entity,
+  const liveliness::ConstEntityPtr & entity,
   const GraphNode::TopicQoSMap & topic_qos_map)
 {
   if (!entity->topic_info().has_value()) {
     return;
   }
   const bool is_pub = is_entity_pub(*entity);
+  const std::string & entity_keyexpr = entity->topic_info()->topic_keyexpr_;
   // The entity added may be local with callbacks registered but there
   // may be other local entities in the graph that are matched.
   int32_t match_count_for_entity = 0;
@@ -219,23 +221,14 @@ void GraphCache::handle_matched_events_for_put(
         sub_size = 0;
       }
       match_count_for_entity += static_cast<int32_t>(sub_size);
-      // Also iterate through the subs to check if any are local and if update event counters.
-      for (liveliness::ConstEntityPtr sub_entity : topic_data_ptr->subs_) {
+      // Also iterate through the subs to check if any are local and update event counters.
+      for (const liveliness::ConstEntityPtr & sub_entity : topic_data_ptr->subs_) {
         // Update counters only if key expressions match.
-        if (entity->topic_info()->topic_keyexpr_ ==
-          sub_entity->topic_info().value().topic_keyexpr_)
-        {
+        if (entity_keyexpr == sub_entity->topic_info().value().topic_keyexpr_) {
           if (is_entity_local(*sub_entity)) {
             update_event_counters(sub_entity, ZENOH_EVENT_SUBSCRIPTION_MATCHED, 1);
           }
         }
-      }
-      // Update event counters for the new entity.
-      if (is_entity_local(*entity) && match_count_for_entity > 0) {
-        update_event_counters(
-          entity,
-          ZENOH_EVENT_PUBLICATION_MATCHED,
-          match_count_for_entity);
       }
     } else {
       // Entity is a sub.
@@ -248,31 +241,29 @@ void GraphCache::handle_matched_events_for_put(
         pub_size = 0;
       }
       match_count_for_entity += static_cast<int32_t>(pub_size);
-      // Also iterate through the pubs to check if any are local and if update event counters.
-      for (liveliness::ConstEntityPtr pub_entity : topic_data_ptr->pubs_) {
+      // Also iterate through the pubs to check if any are local and update event counters.
+      for (const liveliness::ConstEntityPtr & pub_entity : topic_data_ptr->pubs_) {
         // Update counters only if key expressions match.
-        if (entity->topic_info()->topic_keyexpr_ ==
-          pub_entity->topic_info().value().topic_keyexpr_)
-        {
+        if (entity_keyexpr == pub_entity->topic_info().value().topic_keyexpr_) {
           if (is_entity_local(*pub_entity)) {
             update_event_counters(pub_entity, ZENOH_EVENT_PUBLICATION_MATCHED, 1);
           }
         }
       }
-      // Update event counters for the new entity.
-      if (is_entity_local(*entity) && match_count_for_entity > 0) {
-        update_event_counters(
-          entity,
-          ZENOH_EVENT_SUBSCRIPTION_MATCHED,
-          match_count_for_entity);
-      }
     }
+  }
+  // Update event counters once for the new entity after summing across all QoS entries.
+  if (is_entity_local(*entity) && match_count_for_entity > 0) {
+    update_event_counters(
+      entity,
+      is_pub ? ZENOH_EVENT_PUBLICATION_MATCHED : ZENOH_EVENT_SUBSCRIPTION_MATCHED,
+      match_count_for_entity);
   }
 }
 
 ///=============================================================================
 void GraphCache::handle_matched_events_for_del(
-  liveliness::ConstEntityPtr entity,
+  const liveliness::ConstEntityPtr & entity,
   const GraphNode::TopicQoSMap & topic_qos_map)
 {
   // We do not have to report any events for the entity removed event
@@ -284,7 +275,7 @@ void GraphCache::handle_matched_events_for_del(
   if (is_entity_pub(*entity)) {
     // Notify any local subs of a matched event with change -1.
     for (const auto & [_, topic_data_ptr] : topic_qos_map) {
-      for (liveliness::ConstEntityPtr sub_entity : topic_data_ptr->subs_) {
+      for (const liveliness::ConstEntityPtr & sub_entity : topic_data_ptr->subs_) {
         if (is_entity_local(*sub_entity)) {
           update_event_counters(
             sub_entity,
@@ -296,7 +287,7 @@ void GraphCache::handle_matched_events_for_del(
   } else {
     // Notify any local pubs of a matched event with change -1.
     for (const auto & [_, topic_data_ptr] : topic_qos_map) {
-      for (liveliness::ConstEntityPtr pub_entity : topic_data_ptr->pubs_) {
+      for (const liveliness::ConstEntityPtr & pub_entity : topic_data_ptr->pubs_) {
         if (is_entity_local(*pub_entity)) {
           update_event_counters(
             pub_entity,
@@ -313,20 +304,21 @@ void GraphCache::parse_put(
   std::string_view keyexpr,
   bool ignore_from_current_session)
 {
+  if (ignore_from_current_session && liveliness::keyexpr_matches_zid(keyexpr, zid_str_)) {
+    RMW_ZENOH_LOG_DEBUG_NAMED(
+      "rmw_zenoh_cpp",
+      "Ignoring parse_put for %.*s from the same session.\n",
+      static_cast<int>(keyexpr.size()), keyexpr.data());
+    return;
+  }
   liveliness::ConstEntityPtr entity = liveliness::Entity::make(keyexpr);
   if (entity == nullptr) {
     // Error message has already been logged.
     return;
   }
-  if (ignore_from_current_session && is_entity_local(*entity)) {
-    RMW_ZENOH_LOG_DEBUG_NAMED(
-      "rmw_zenoh_cpp",
-      "Ignoring parse_put for %s from the same session.\n", entity->liveliness_keyexpr().c_str());
-    return;
-  }
 
   // Lock the graph mutex before accessing the graph.
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::unique_lock<std::shared_mutex> lock(graph_mutex_);
 
   // If the namespace did not exist, create it and add the node to the graph and return.
   NamespaceMap::iterator ns_it = graph_.find(entity->node_namespace());
@@ -353,10 +345,10 @@ void GraphCache::parse_put(
     entity->node_name());
   NodeMap::iterator node_it = std::find_if(
     range.first, range.second,
-    [entity](const std::pair<std::string, GraphNodePtr> & node_it)
+    [&entity](const NodeMap::value_type & entry)
     {
       // Match nodes if their zenoh session and node ids match.
-      return entity->zid() == node_it.second->zid_ && entity->nid() == node_it.second->nid_;
+      return entity->zid() == entry.second->zid_ && entity->nid() == entry.second->nid_;
     });
   if (node_it == range.second) {
     // Either the first time a node with this name is added or with an existing
@@ -387,8 +379,8 @@ void GraphCache::parse_put(
 
 ///=============================================================================
 void GraphCache::update_topic_maps_for_del(
-  GraphNodePtr graph_node,
-  liveliness::ConstEntityPtr entity)
+  const GraphNodePtr & graph_node,
+  const liveliness::ConstEntityPtr & entity)
 {
   if (entity->type() == EntityType::Node) {
     // Nothing to update for a node entity->
@@ -418,7 +410,7 @@ void GraphCache::update_topic_maps_for_del(
 ///=============================================================================
 void GraphCache::update_topic_map_for_del(
   GraphNode::TopicMap & topic_map,
-  liveliness::ConstEntityPtr entity,
+  const liveliness::ConstEntityPtr & entity,
   bool report_events)
 {
   if (!entity->topic_info().has_value()) {
@@ -469,17 +461,18 @@ void GraphCache::update_topic_map_for_del(
   }
 
   // Decrement the relevant counters. If both counters are 0 remove from cache.
-  if (is_pub) {
-    cache_topic_qos_it->second->pubs_.erase(entity);
-  } else {
+  const std::size_t erased = is_pub ?
+    cache_topic_qos_it->second->pubs_.erase(entity) :
     cache_topic_qos_it->second->subs_.erase(entity);
+  if (erased == 0) {
+    return;
   }
   // If after removing the entity, the parent map is empty, then remove parent
   // map.
   if (cache_topic_qos_it->second->pubs_.empty() &&
     cache_topic_qos_it->second->subs_.empty())
   {
-    cache_topic_type_it->second.erase(qos_str);
+    cache_topic_type_it->second.erase(cache_topic_qos_it);
   }
   // Check for matched events
   if (report_events) {
@@ -537,19 +530,20 @@ void GraphCache::parse_del(
   std::string_view keyexpr,
   bool ignore_from_current_session)
 {
+  if (ignore_from_current_session && liveliness::keyexpr_matches_zid(keyexpr, zid_str_)) {
+    RMW_ZENOH_LOG_DEBUG_NAMED(
+      "rmw_zenoh_cpp",
+      "Ignoring parse_del for %.*s from the same session.\n",
+      static_cast<int>(keyexpr.size()), keyexpr.data());
+    return;
+  }
   liveliness::ConstEntityPtr entity = liveliness::Entity::make(keyexpr);
   if (entity == nullptr) {
     // Error message has already been logged.
     return;
   }
-  if (ignore_from_current_session && is_entity_local(*entity)) {
-    RMW_ZENOH_LOG_DEBUG_NAMED(
-      "rmw_zenoh_cpp",
-      "Ignoring parse_del for %s from the same session.\n", entity->liveliness_keyexpr().c_str());
-    return;
-  }
   // Lock the graph mutex before accessing the graph.
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::unique_lock<std::shared_mutex> lock(graph_mutex_);
 
   // If namespace does not exist, ignore the request.
   NamespaceMap::iterator ns_it = graph_.find(entity->node_namespace());
@@ -562,10 +556,10 @@ void GraphCache::parse_del(
     entity->node_name());
   NodeMap::iterator node_it = std::find_if(
     range.first, range.second,
-    [entity](const std::pair<std::string, GraphNodePtr> & node_it)
+    [&entity](const NodeMap::value_type & entry)
     {
       // Match nodes if their zenoh session and node ids match.
-      return entity->zid() == node_it.second->zid_ && entity->nid() == node_it.second->nid_;
+      return entity->zid() == entry.second->zid_ && entity->nid() == entry.second->nid_;
     });
   if (node_it == range.second) {
     // Node does not exist.
@@ -603,8 +597,8 @@ void GraphCache::parse_del(
     }
     ns_it->second.erase(node_it);
     total_nodes_in_graph_ -= 1;
-    if (ns_it->second.size() == 0) {
-      graph_.erase(entity->node_namespace());
+    if (ns_it->second.empty()) {
+      graph_.erase(ns_it);
     }
     return;
   }
@@ -620,7 +614,7 @@ rmw_ret_t GraphCache::get_node_names(
   rcutils_string_array_t * enclaves,
   rcutils_allocator_t * allocator) const
 {
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
   if (RMW_RET_OK != rmw_check_zero_rmw_string_array(node_names)) {
     return RMW_RET_INVALID_ARGUMENT;
   }
@@ -694,7 +688,7 @@ rmw_ret_t GraphCache::get_node_names(
     for (NodeMap::const_iterator node_it = ns_it->second.begin(); node_it != ns_it->second.end();
       ++node_it)
     {
-      const GraphNodePtr node = node_it->second;
+      const GraphNodePtr & node = node_it->second;
       node_names->data[j] = rcutils_strdup(node->name_.c_str(), *allocator);
       if (!node_names->data[j]) {
         return RMW_RET_BAD_ALLOC;
@@ -813,7 +807,7 @@ rmw_ret_t GraphCache::get_topic_names_and_types(
   RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
     allocator, "get_node_names allocator is not valid", return RMW_RET_INVALID_ARGUMENT);
 
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
   return fill_names_and_types(graph_topics_, allocator, topic_names_and_types);
 }
 
@@ -822,7 +816,7 @@ rmw_ret_t GraphCache::publisher_count_matched_subscriptions(
   const liveliness::TopicInfo & pub_topic_info,
   size_t * subscription_count)
 {
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
   // TODO(Yadunund): Replace this logic by returning a number that is tracked once
   // we support matched qos events.
   *subscription_count = 0;
@@ -857,7 +851,7 @@ rmw_ret_t GraphCache::subscription_count_matched_publishers(
   const liveliness::TopicInfo & sub_topic_info,
   size_t * publisher_count)
 {
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
   // TODO(Yadunund): Replace this logic by returning a number that is tracked once
   // we support matched qos events.
   *publisher_count = 0;
@@ -871,8 +865,8 @@ rmw_ret_t GraphCache::subscription_count_matched_publishers(
         if (!topic_data->pubs_.empty()) {
           rmw_qos_compatibility_type_t is_compatible;
           rmw_ret_t ret = rmw_qos_profile_check_compatible(
-            sub_topic_info.qos_,
             topic_data->info_.qos_,
+            sub_topic_info.qos_,
             &is_compatible,
             nullptr,
             0);
@@ -895,7 +889,7 @@ rmw_ret_t GraphCache::get_service_names_and_types(
   RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
     allocator, "get_node_names allocator is not valid", return RMW_RET_INVALID_ARGUMENT);
 
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
   return fill_names_and_types(graph_services_, allocator, service_names_and_types);
 }
 
@@ -905,14 +899,13 @@ rmw_ret_t GraphCache::count_publishers(
   size_t * count) const
 {
   *count = 0;
-  std::lock_guard<std::mutex> lock(graph_mutex_);
-  if (graph_topics_.count(topic_name) != 0) {
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
+  const auto topic_it = graph_topics_.find(std::string_view(topic_name));
+  if (topic_it != graph_topics_.end()) {
     // Iterate through all the types and increment count.
-    for (const std::pair<const std::string,
-      GraphNode::TopicQoSMap> & topic_data : graph_topics_.at(topic_name))
-    {
-      for (auto it = topic_data.second.begin(); it != topic_data.second.end(); ++it) {
-        *count += it->second->pubs_.size();
+    for (const auto & topic_data : topic_it->second) {
+      for (const auto & qos_entry : topic_data.second) {
+        *count += qos_entry.second->pubs_.size();
       }
     }
   }
@@ -926,14 +919,13 @@ rmw_ret_t GraphCache::count_subscriptions(
   size_t * count) const
 {
   *count = 0;
-  std::lock_guard<std::mutex> lock(graph_mutex_);
-  if (graph_topics_.count(topic_name) != 0) {
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
+  const auto topic_it = graph_topics_.find(std::string_view(topic_name));
+  if (topic_it != graph_topics_.end()) {
     // Iterate through all the types and increment count.
-    for (const std::pair<const std::string,
-      GraphNode::TopicQoSMap> & topic_data : graph_topics_.at(topic_name))
-    {
-      for (auto it = topic_data.second.begin(); it != topic_data.second.end(); ++it) {
-        *count += it->second->subs_.size();
+    for (const auto & topic_data : topic_it->second) {
+      for (const auto & qos_entry : topic_data.second) {
+        *count += qos_entry.second->subs_.size();
       }
     }
   }
@@ -947,14 +939,13 @@ rmw_ret_t GraphCache::count_services(
   size_t * count) const
 {
   *count = 0;
-  std::lock_guard<std::mutex> lock(graph_mutex_);
-  if (graph_services_.count(service_name) != 0) {
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
+  const auto service_it = graph_services_.find(std::string_view(service_name));
+  if (service_it != graph_services_.end()) {
     // Iterate through all the types and increment count.
-    for (const std::pair<const std::string,
-      GraphNode::TopicQoSMap> & topic_data : graph_services_.at(service_name))
-    {
-      for (auto it = topic_data.second.begin(); it != topic_data.second.end(); ++it) {
-        *count += it->second->subs_.size();
+    for (const auto & topic_data : service_it->second) {
+      for (const auto & qos_entry : topic_data.second) {
+        *count += qos_entry.second->subs_.size();
       }
     }
   }
@@ -968,14 +959,13 @@ rmw_ret_t GraphCache::count_clients(
   size_t * count) const
 {
   *count = 0;
-  std::lock_guard<std::mutex> lock(graph_mutex_);
-  if (graph_services_.count(service_name) != 0) {
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
+  const auto service_it = graph_services_.find(std::string_view(service_name));
+  if (service_it != graph_services_.end()) {
     // Iterate through all the types and increment count.
-    for (const std::pair<const std::string,
-      GraphNode::TopicQoSMap> & topic_data : graph_services_.at(service_name))
-    {
-      for (auto it = topic_data.second.begin(); it != topic_data.second.end(); ++it) {
-        *count += it->second->pubs_.size();
+    for (const auto & topic_data : service_it->second) {
+      for (const auto & qos_entry : topic_data.second) {
+        *count += qos_entry.second->pubs_.size();
       }
     }
   }
@@ -1020,7 +1010,7 @@ rmw_ret_t GraphCache::get_entity_names_and_types_by_node(
     return ret;
   }
 
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
 
   // Check if namespace exists.
   NamespaceMap::const_iterator ns_it = graph_.find(node_namespace);
@@ -1068,9 +1058,9 @@ rmw_ret_t GraphCache::get_entities_info_by_topic(
     return RMW_RET_INVALID_ARGUMENT;
   }
 
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
 
-  GraphNode::TopicMap::const_iterator topic_it = graph_topics_.find(topic_name);
+  GraphNode::TopicMap::const_iterator topic_it = graph_topics_.find(std::string_view(topic_name));
   // Exit early if the topic does not exist in the graph.
   if (topic_it == graph_topics_.end()) {
     return RMW_RET_OK;
@@ -1149,7 +1139,7 @@ rmw_ret_t GraphCache::service_server_is_available(
   bool * is_available) const
 {
   *is_available = false;
-  std::lock_guard<std::mutex> lock(graph_mutex_);
+  std::shared_lock<std::shared_mutex> lock(graph_mutex_);
   GraphNode::TopicMap::const_iterator service_it = graph_services_.find(client_topic_info.name_);
   if (service_it != graph_services_.end()) {
     GraphNode::TopicTypeMap::const_iterator type_it =
@@ -1210,6 +1200,7 @@ void GraphCache::remove_qos_event_callbacks(std::size_t entity_gid_hash)
 {
   std::lock_guard<std::mutex> lock(events_mutex_);
   event_callbacks_.erase(entity_gid_hash);
+  unregistered_event_changes_.erase(entity_gid_hash);
 }
 
 ///=============================================================================
@@ -1234,7 +1225,7 @@ bool GraphCache::is_entity_pub(const liveliness::Entity & entity)
 
 ///=============================================================================
 void GraphCache::update_event_counters(
-  liveliness::ConstEntityPtr entity,
+  const liveliness::ConstEntityPtr & entity,
   const rmw_zenoh_event_type_t event_id,
   int32_t change)
 {

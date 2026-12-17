@@ -20,13 +20,12 @@
 #include <cinttypes>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <utility>
 #include <vector>
 
 #include "attachment_helpers.hpp"
-#include "rcpputils/scope_exit.hpp"
-
-#include "rmw/error_handling.h"
+#include "zenoh_config.hpp"
 
 namespace rmw_zenoh_cpp
 {
@@ -34,45 +33,27 @@ namespace rmw_zenoh_cpp
 ZenohQuery::ZenohQuery(
   const zenoh::Query & query,
   std::chrono::nanoseconds::rep received_timestamp)
-: query_(query.clone())
+: received_timestamp_(received_timestamp),
+  owned_(true)
 {
-  received_timestamp_ = received_timestamp;
+  ::z_query_clone(&query_, zenoh::interop::as_loaned_c_ptr(query));
 }
-
-///=============================================================================
-std::chrono::nanoseconds::rep ZenohQuery::get_received_timestamp() const
-{
-  return received_timestamp_;
-}
-
-///=============================================================================
-const zenoh::Query & ZenohQuery::get_query() const {return query_;}
 
 ///=============================================================================
 ZenohReply::ZenohReply(
   const zenoh::Reply & reply,
   std::chrono::nanoseconds::rep received_timestamp)
+: received_timestamp_(received_timestamp),
+  owned_(true)
 {
-  reply_ = reply.clone();
-  received_timestamp_ = received_timestamp;
+  ::z_reply_clone(&reply_, zenoh::interop::as_loaned_c_ptr(reply));
 }
 
 ///=============================================================================
-const zenoh::Reply & ZenohReply::get_sample() const
+std::vector<uint8_t> & thread_local_deser_scratch()
 {
-  return reply_.value();
-}
-
-///=============================================================================
-std::chrono::nanoseconds::rep ZenohReply::get_received_timestamp() const
-{
-  return received_timestamp_;
-}
-
-int64_t get_system_time_in_ns()
-{
-  auto now = std::chrono::system_clock::now().time_since_epoch();
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+  thread_local std::vector<uint8_t> scratch;
+  return scratch;
 }
 
 ///=============================================================================
@@ -95,34 +76,14 @@ std::pair<const uint8_t *, size_t> borrowed_payload_view(
     return {view->len > 0 ? view->data : nullptr, view->len};
   }
 #endif
-  if (scratch.empty()) {
-    scratch = bytes.as_vector();
+  const size_t len = bytes.size();
+  if (len == 0) {
+    return {nullptr, 0};
   }
-  return {scratch.empty() ? nullptr : scratch.data(), scratch.size()};
-}
-
-///=============================================================================
-const uint8_t * Payload::data() const
-{
-  return data_and_size().first;
-}
-
-///=============================================================================
-std::pair<const uint8_t *, size_t> Payload::data_and_size() const
-{
-  return borrowed_payload_view(bytes_, linearized_);
-}
-
-///=============================================================================
-size_t Payload::size() const
-{
-  return bytes_.size();
-}
-
-///=============================================================================
-bool Payload::empty() const
-{
-  return bytes_.size() == 0;
+  scratch.resize(len);
+  auto reader = bytes.reader();
+  const size_t read_bytes = reader.read(scratch.data(), len);
+  return {read_bytes > 0 ? scratch.data() : nullptr, read_bytes};
 }
 
 ///=============================================================================
@@ -138,24 +99,51 @@ void Payload::copy_to(uint8_t * dst, size_t len) const
     return;
   }
 #endif
-  if (!linearized_.empty()) {
-    std::memcpy(dst, linearized_.data(), len);
-    return;
-  }
   auto reader = bytes_.reader();
   reader.read(dst, len);
 }
 
 ///=============================================================================
+zenoh::Bytes make_zbytes_copy(const uint8_t * data, size_t len)
+{
+  zenoh::Bytes bytes;
+  if (data == nullptr || len == 0) {
+    return bytes;
+  }
+  if (::z_bytes_copy_from_buf(zenoh::interop::as_owned_c_ptr(bytes), data, len) != Z_OK) {
+    return zenoh::Bytes();
+  }
+  return bytes;
+}
+
+///=============================================================================
 namespace
 {
-extern "C" void rcutils_allocator_z_bytes_drop(void * data, void * context)
+extern "C" void default_allocator_z_bytes_drop(void * data, void * context)
 {
+  (void)context;
   if (data == nullptr) {
     return;
   }
-  auto * allocator = static_cast<rcutils_allocator_t *>(context);
-  allocator->deallocate(data, allocator->state);
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  allocator.deallocate(data, allocator.state);
+}
+
+extern "C" void custom_allocator_z_bytes_drop(void * data, void * context)
+{
+  auto * owned_alloc = static_cast<rcutils_allocator_t *>(context);
+  if (data != nullptr && owned_alloc != nullptr) {
+    owned_alloc->deallocate(data, owned_alloc->state);
+  }
+  delete owned_alloc;
+}
+
+extern "C" void aligned_heap_z_bytes_drop(void * data, void * context)
+{
+  (void)context;
+  if (data != nullptr) {
+    ::operator delete(data, std::align_val_t(8));
+  }
 }
 }  // namespace
 
@@ -172,30 +160,84 @@ zenoh::Bytes make_zbytes_from_allocator(
     allocator->deallocate(data, allocator->state);
     return bytes;
   }
+  const rcutils_allocator_t def = rcutils_get_default_allocator();
+  if (allocator->deallocate == def.deallocate && allocator->state == def.state) {
+    if (::z_bytes_from_buf(
+        zenoh::interop::as_owned_c_ptr(bytes), data, len,
+        &default_allocator_z_bytes_drop, nullptr) != Z_OK)
+    {
+      allocator->deallocate(data, allocator->state);
+      return zenoh::Bytes();
+    }
+    return bytes;
+  }
+  auto * owned_alloc = new (std::nothrow) rcutils_allocator_t(*allocator);
+  if (owned_alloc == nullptr) {
+    allocator->deallocate(data, allocator->state);
+    return zenoh::Bytes();
+  }
   if (::z_bytes_from_buf(
       zenoh::interop::as_owned_c_ptr(bytes), data, len,
-      &rcutils_allocator_z_bytes_drop, allocator) != Z_OK)
+      &custom_allocator_z_bytes_drop, owned_alloc) != Z_OK)
   {
+    delete owned_alloc;
     allocator->deallocate(data, allocator->state);
     return zenoh::Bytes();
   }
   return bytes;
 }
 
-///=============================================================================
-// Create Layout for provider's memory
-// Provider's alignment is 1 (=2^0) bytes as we are going to make only 1-byte aligned allocations
-// TODO(yellowhatter): use zenoh_shm_message_size_threshold as base for alignment
-ShmContext::ShmContext(size_t msgsize_threshold)
-: msgsize_threshold(msgsize_threshold)
-{}
-
-bool ShmContext::has_cached_provider() const noexcept
+zenoh::Bytes make_zbytes_from_aligned_heap(uint8_t * data, size_t len)
 {
-  return provider_cached_.load(std::memory_order_acquire);
+  zenoh::Bytes bytes;
+  if (data == nullptr) {
+    return bytes;
+  }
+  if (len == 0) {
+    ::operator delete(data, std::align_val_t(8));
+    return bytes;
+  }
+  if (::z_bytes_from_buf(
+      zenoh::interop::as_owned_c_ptr(bytes), data, len,
+      &aligned_heap_z_bytes_drop, nullptr) != Z_OK)
+  {
+    ::operator delete(data, std::align_val_t(8));
+    return zenoh::Bytes();
+  }
+  return bytes;
 }
 
-const zenoh::ShmProvider * ShmContext::get_shm_provider(zenoh::Session & session)
+zenoh::Bytes wrap_plain_loaned_payload(zenoh::Bytes && data_bytes)
+{
+  zenoh::Bytes::Writer writer;
+  zenoh::ZResult res = Z_OK;
+  writer.write_all(kNativeCdrHeader.data(), kNativeCdrHeader.size(), &res);
+  if (res != Z_OK) {
+    return zenoh::Bytes();
+  }
+  writer.append(std::move(data_bytes), &res);
+  if (res != Z_OK) {
+    return zenoh::Bytes();
+  }
+  zenoh::Bytes out = std::move(writer).finish();
+  return out;
+}
+
+///=============================================================================
+ShmContext::ShmContext(size_t msgsize_threshold, size_t pool_size, bool init_eager)
+: msgsize_threshold(msgsize_threshold), init_eager(init_eager)
+{
+  constexpr size_t kDefaultLoanPoolSize = 48ULL * 1024ULL * 1024ULL;
+  if (const auto override_size = zenoh_loaned_shm_pool_size()) {
+    loan_pool_size_ = *override_size;
+  } else {
+    loan_pool_size_ = pool_size > 0 ? pool_size : kDefaultLoanPoolSize;
+  }
+}
+
+const zenoh::ShmProvider * ShmContext::get_shm_provider(
+  zenoh::Session & session,
+  bool blocking)
 {
   if (provider_cached_.load(std::memory_order_acquire)) {
     return &cached_provider_->shm_provider();
@@ -204,7 +246,7 @@ const zenoh::ShmProvider * ShmContext::get_shm_provider(zenoh::Session & session
   if (provider_cached_.load(std::memory_order_relaxed)) {
     return &cached_provider_->shm_provider();
   }
-  auto maybe_provider = session.obtain_shm_provider();
+  auto maybe_provider = session.obtain_shm_provider(blocking);
   if (std::holds_alternative<zenoh::SharedShmProvider>(maybe_provider)) {
     cached_provider_.emplace(std::get<zenoh::SharedShmProvider>(std::move(maybe_provider)));
     provider_cached_.store(true, std::memory_order_release);
@@ -221,7 +263,43 @@ std::optional<zenoh::ZShmMut> ShmContext::allocate_from_provider(
   if (std::holds_alternative<zenoh::ZShmMut>(alloc_result)) {
     return std::get<zenoh::ZShmMut>(std::move(alloc_result));
   }
+  if (!std::holds_alternative<zenoh::AllocError>(alloc_result)) {
+    return std::nullopt;
+  }
+  alloc_result = provider.alloc_gc(size);
+  if (std::holds_alternative<zenoh::ZShmMut>(alloc_result)) {
+    return std::get<zenoh::ZShmMut>(std::move(alloc_result));
+  }
+  if (!std::holds_alternative<zenoh::AllocError>(alloc_result)) {
+    return std::nullopt;
+  }
   alloc_result = provider.alloc_gc_defrag(size);
+  if (std::holds_alternative<zenoh::ZShmMut>(alloc_result)) {
+    return std::get<zenoh::ZShmMut>(std::move(alloc_result));
+  }
+  return std::nullopt;
+}
+
+std::optional<zenoh::ZShmMut> ShmContext::allocate_aligned_from_provider(
+  const zenoh::ShmProvider & provider,
+  size_t size,
+  zenoh::AllocAlignment alignment)
+{
+  auto alloc_result = provider.alloc(size, alignment);
+  if (std::holds_alternative<zenoh::ZShmMut>(alloc_result)) {
+    return std::get<zenoh::ZShmMut>(std::move(alloc_result));
+  }
+  if (!std::holds_alternative<zenoh::AllocError>(alloc_result)) {
+    return std::nullopt;
+  }
+  alloc_result = provider.alloc_gc(size, alignment);
+  if (std::holds_alternative<zenoh::ZShmMut>(alloc_result)) {
+    return std::get<zenoh::ZShmMut>(std::move(alloc_result));
+  }
+  if (!std::holds_alternative<zenoh::AllocError>(alloc_result)) {
+    return std::nullopt;
+  }
+  alloc_result = provider.alloc_gc_defrag(size, alignment);
   if (std::holds_alternative<zenoh::ZShmMut>(alloc_result)) {
     return std::get<zenoh::ZShmMut>(std::move(alloc_result));
   }
@@ -238,46 +316,127 @@ std::optional<zenoh::ZShmMut> ShmContext::allocate_cached(size_t size) const
 
 std::optional<zenoh::ZShmMut> ShmContext::allocate(zenoh::Session & session, size_t size)
 {
-  const zenoh::ShmProvider * provider = get_shm_provider(session);
+  const zenoh::ShmProvider * provider = get_shm_provider(session, false);
   if (provider == nullptr) {
     return std::nullopt;
   }
   return allocate_from_provider(*provider, size);
 }
 
+std::optional<zenoh::ZShmMut> ShmContext::allocate_aligned_for_loan(size_t size)
+{
+  if (size == 0 || size < msgsize_threshold) {
+    return std::nullopt;
+  }
+  uint8_t state = loan_provider_state_.load(std::memory_order_acquire);
+  if (state == 0) {
+    std::lock_guard<std::mutex> lock(loan_provider_mutex_);
+    state = loan_provider_state_.load(std::memory_order_relaxed);
+    if (state == 0) {
+      zenoh::ZResult err = Z_OK;
+      const size_t aligned_pool_size = (loan_pool_size_ + 7u) & ~size_t{7u};
+      zenoh::MemoryLayout layout(aligned_pool_size, ALIGN_8_BYTES, &err);
+      if (err == Z_OK) {
+        zenoh::PosixShmProvider prov(std::move(layout), &err);
+        if (err == Z_OK) {
+          loan_provider_.emplace(std::move(prov));
+          loan_provider_state_.store(1, std::memory_order_release);
+          state = 1;
+        }
+      }
+      if (state != 1) {
+        loan_provider_state_.store(2, std::memory_order_release);
+        return std::nullopt;
+      }
+    }
+  }
+  if (state != 1) {
+    return std::nullopt;
+  }
+  return allocate_aligned_from_provider(*loan_provider_, size, ALIGN_8_BYTES);
+}
+
+ImageShmPool::ImageShmPool(size_t bytes, bool init_eager)
+: bytes_(bytes)
+{
+  if (init_eager) {
+    init_provider();
+  }
+}
+
+void ImageShmPool::init_provider()
+{
+  std::call_once(
+    init_, [this]() {
+      zenoh::ZResult result = Z_OK;
+      provider_.emplace(bytes_, &result);
+      if (result != Z_OK) {
+        provider_.reset();
+        RMW_ZENOH_LOG_WARN_NAMED(
+          "rmw_zenoh_cpp", "Cannot create %zu-byte image SHM pool, using heap.", bytes_);
+      }
+    });
+}
+
+std::optional<zenoh::ZShmMut> ImageShmPool::allocate(size_t size)
+{
+  if (size == 0 || size > bytes_) {
+    return std::nullopt;
+  }
+  init_provider();
+  if (!provider_) {
+    return std::nullopt;
+  }
+  return ShmContext::allocate_from_provider(*provider_, size);
+}
+
 ///=============================================================================
 namespace
 {
-constexpr size_t kPoolMinShift = 6;   // 64 B
-constexpr size_t kPoolMaxShift = 26;  // 64 MiB
-constexpr size_t kPoolNumClasses = kPoolMaxShift - kPoolMinShift + 1;
+// Size classes for total allocation bytes (sizeof(BlockHeader) + usable capacity):
+//   class 0: 64 B, class 1: 128 B
+//   for each msb in [7..25]: 1.5 * 2^msb and 2 * 2^msb (192, 256, 384, 512, ..., 64 MiB).
+// Keeps total allocation sizes aligned to pages/allocator bins and bounds internal
+// fragmentation to <= 1.5x for allocations above 128 B.
+constexpr size_t kPoolMaxTotal = size_t{1} << 26;  // 64 MiB
+constexpr size_t kPoolNumClasses = 2 + (25 - 7 + 1) * 2;  // 40
 constexpr size_t kPoolNumShards = 8;
 
-inline size_t class_for_size(size_t size) noexcept
+inline size_t class_for_total(size_t needed) noexcept
 {
-  if (size <= (size_t{1} << kPoolMinShift)) {
+  if (needed <= 64) {
     return 0;
   }
-  if (size > (size_t{1} << kPoolMaxShift)) {
+  if (needed <= 128) {
+    return 1;
+  }
+  if (needed > kPoolMaxTotal) {
     return kPoolNumClasses;
   }
 #if defined(__GNUC__) || defined(__clang__)
-  const int lz =
-    __builtin_clzll(static_cast<unsigned long long>(size - 1));  // NOLINT(runtime/int)
-  return static_cast<size_t>(sizeof(unsigned long long) * 8 - lz) -  // NOLINT(runtime/int)
-         kPoolMinShift;
+  const size_t msb = static_cast<size_t>(
+    sizeof(unsigned long long) * 8 - 1 -  // NOLINT(runtime/int)
+    __builtin_clzll(static_cast<unsigned long long>(needed - 1)));  // NOLINT(runtime/int)
 #else
-  size_t shift = kPoolMinShift;
-  while ((size_t{1} << shift) < size) {
-    ++shift;
+  size_t msb = 7;
+  while ((size_t{1} << (msb + 1)) < needed) {
+    ++msb;
   }
-  return shift - kPoolMinShift;
 #endif
+  const size_t half = size_t{3} << (msb - 1);
+  return 2 + (msb - 7) * 2 + (needed <= half ? 0 : 1);
 }
 
-inline size_t size_for_class(size_t cls) noexcept
+inline size_t total_for_class(size_t cls) noexcept
 {
-  return size_t{1} << (kPoolMinShift + cls);
+  if (cls == 0) {
+    return 64;
+  }
+  if (cls == 1) {
+    return 128;
+  }
+  const size_t msb = 7 + (cls - 2) / 2;
+  return ((cls - 2) & 1u) == 0 ? (size_t{3} << (msb - 1)) : (size_t{1} << (msb + 1));
 }
 
 inline size_t thread_shard_index() noexcept
@@ -294,20 +453,34 @@ struct BufferPool::Impl
   struct alignas (16) BlockHeader
   {
     Impl * owner;
+    BlockHeader * next;
     size_t capacity;
     uint8_t class_idx;
     uint8_t shard_idx;
   };
+  static_assert(sizeof(BlockHeader) == 32, "BlockHeader expected to be 32 bytes");
 
   struct alignas (64) Shard
   {
     std::mutex mutex;
-    bool alive{true};
-    std::array<std::vector<BlockHeader *>, kPoolNumClasses> free_lists;
+    std::array<BlockHeader *, kPoolNumClasses> local_free{};
+    alignas(64) std::atomic<bool> alive_atomic;
+    // Starts at 1 for the BufferPool owner's reference; each in-flight z_bytes
+    // adds 1. Whoever drops in_flight from 1 to 0 uniquely owns final drain.
+    std::atomic<size_t> in_flight{1};
+    std::array<std::atomic<BlockHeader *>, kPoolNumClasses> remote_free;
+
+    Shard()
+      : alive_atomic(true)
+    {
+      for (auto & head : remote_free) {
+        head.store(nullptr, std::memory_order_relaxed);
+      }
+    }
   };
 
-  explicit Impl(size_t max_size)
-  : max_size_(max_size)
+  explicit Impl(size_t max_size, bool single_publisher = false)
+  : max_size_(max_size), single_publisher_(single_publisher)
   {}
 
   static uint8_t * data_from_header(BlockHeader * hdr) noexcept
@@ -320,12 +493,63 @@ struct BufferPool::Impl
     return reinterpret_cast<BlockHeader *>(data) - 1;
   }
 
-  bool reserve_budget(size_t cap) noexcept
+  static void push_remote(Shard & shard, BlockHeader * hdr) noexcept
+  {
+    auto & head = shard.remote_free[hdr->class_idx];
+    BlockHeader * old_head = head.load(std::memory_order_relaxed);
+    do {
+      hdr->next = old_head;
+    } while (!head.compare_exchange_weak(
+      old_head, hdr, std::memory_order_release, std::memory_order_relaxed));
+  }
+
+  // Caller must hold shard.mutex (or uniquely own shard after in_flight hits 0).
+  static BlockHeader * pop_shard_class_locked(Shard & shard, size_t cls) noexcept
+  {
+    BlockHeader * hdr = shard.local_free[cls];
+    if (hdr != nullptr) {
+      shard.local_free[cls] = hdr->next;
+      hdr->next = nullptr;
+      return hdr;
+    }
+    if (shard.remote_free[cls].load(std::memory_order_relaxed) == nullptr) {
+      return nullptr;
+    }
+    // Drain the entire stack via exchange(nullptr) — ABA-free with push-only CAS.
+    BlockHeader * batch = shard.remote_free[cls].exchange(nullptr, std::memory_order_acq_rel);
+    if (batch == nullptr) {
+      return nullptr;
+    }
+    shard.local_free[cls] = batch->next;
+    batch->next = nullptr;
+    return batch;
+  }
+
+  static void free_list_chain(BlockHeader * head, const rcutils_allocator_t & allocator) noexcept
+  {
+    while (head != nullptr) {
+      BlockHeader * next = head->next;
+      allocator.deallocate(head, allocator.state);
+      head = next;
+    }
+  }
+
+  static void drain_all_uncontended(Shard & shard, const rcutils_allocator_t & allocator) noexcept
+  {
+    for (size_t c = 0; c < kPoolNumClasses; ++c) {
+      free_list_chain(shard.local_free[c], allocator);
+      shard.local_free[c] = nullptr;
+      BlockHeader * remote = shard.remote_free[c].exchange(nullptr, std::memory_order_acq_rel);
+      free_list_chain(remote, allocator);
+    }
+  }
+
+  bool reserve_budget(size_t total_bytes) noexcept
   {
     size_t cur = total_size_.load(std::memory_order_relaxed);
-    while (cur <= max_size_ && cap <= max_size_ - cur) {
+    while (cur <= max_size_ && total_bytes <= max_size_ - cur) {
       if (total_size_.compare_exchange_weak(
-          cur, cur + cap, std::memory_order_relaxed, std::memory_order_relaxed))
+          cur, cur + total_bytes, std::memory_order_relaxed, std::memory_order_relaxed))
       {
         return true;
       }
@@ -338,10 +562,7 @@ struct BufferPool::Impl
     for (size_t offset = 1; offset < kPoolNumShards; ++offset) {
       const size_t s = (skip_shard + offset) & (kPoolNumShards - 1);
       std::lock_guard<std::mutex> guard(shards_[s].mutex);
-      auto & list = shards_[s].free_lists[cls];
-      if (!list.empty()) {
-        BlockHeader * hdr = list.back();
-        list.pop_back();
+      if (BlockHeader * hdr = pop_shard_class_locked(shards_[s], cls)) {
         return hdr;
       }
     }
@@ -351,126 +572,190 @@ struct BufferPool::Impl
   void evict_at_least(size_t needed, size_t start_shard)
   {
     rcutils_allocator_t allocator = rcutils_get_default_allocator();
-    std::vector<BlockHeader *> to_free;
+    constexpr size_t kBatchCap = 64;
+    std::array<BlockHeader *, kBatchCap> batch;
+    size_t batch_len = 0;
     size_t freed = 0;
 
+    auto flush_batch = [&]() {
+        if (batch_len == 0) {
+          return;
+        }
+        size_t batch_bytes = 0;
+        for (size_t i = 0; i < batch_len; ++i) {
+          batch_bytes += batch[i]->capacity + sizeof(BlockHeader);
+          allocator.deallocate(batch[i], allocator.state);
+        }
+        total_size_.fetch_sub(batch_bytes, std::memory_order_relaxed);
+        batch_len = 0;
+      };
+
+    // A full camera pool normally has all frames in flight. Scan its free lists
+    // under one lock and free detached blocks outside the lock on format changes.
+    if (single_publisher_) {
+      Shard & shard = shards_[start_shard];
+      size_t c = kPoolNumClasses;
+      while (c > 0 && freed < needed) {
+        {
+          std::lock_guard<std::mutex> guard(shard.mutex);
+          while (c > 0 && freed < needed && batch_len < kBatchCap) {
+            if (BlockHeader * hdr = pop_shard_class_locked(shard, c - 1)) {
+              freed += hdr->capacity + sizeof(BlockHeader);
+              batch[batch_len++] = hdr;
+            } else {
+              --c;
+            }
+          }
+        }
+        flush_batch();
+      }
+      return;
+    }
     for (size_t c = kPoolNumClasses; c-- > 0 && freed < needed; ) {
       for (size_t offset = 0; offset < kPoolNumShards && freed < needed; ++offset) {
         const size_t s = (start_shard + offset) & (kPoolNumShards - 1);
-        std::lock_guard<std::mutex> guard(shards_[s].mutex);
-        auto & list = shards_[s].free_lists[c];
-        while (!list.empty() && freed < needed) {
-          BlockHeader * hdr = list.back();
-          list.pop_back();
-          freed += hdr->capacity;
-          to_free.push_back(hdr);
+        while (freed < needed) {
+          {
+            std::lock_guard<std::mutex> guard(shards_[s].mutex);
+            while (freed < needed && batch_len < kBatchCap) {
+              BlockHeader * hdr = pop_shard_class_locked(shards_[s], c);
+              if (hdr == nullptr) {
+                break;
+              }
+              freed += hdr->capacity + sizeof(BlockHeader);
+              batch[batch_len++] = hdr;
+            }
+          }
+          if (batch_len == kBatchCap) {
+            flush_batch();
+          } else {
+            break;
+          }
         }
       }
     }
-
-    if (freed > 0) {
-      total_size_.fetch_sub(freed, std::memory_order_relaxed);
-      for (BlockHeader * hdr : to_free) {
-        allocator.deallocate(hdr, allocator.state);
-      }
-    }
+    flush_batch();
   }
 
   BlockHeader * allocate(size_t size)
   {
-    if (size == 0 || max_size_ == 0) {
+    if (size == 0 || max_size_ == 0 || size > kPoolMaxTotal - sizeof(BlockHeader)) {
       return nullptr;
     }
-    const size_t cls = class_for_size(size);
+    const size_t cls = class_for_total(size + sizeof(BlockHeader));
     if (cls >= kPoolNumClasses) {
       return nullptr;
     }
-    const size_t cap = size_for_class(cls);
-    if (cap > max_size_) {
+    const size_t total_bytes = total_for_class(cls);
+    // Avoid letting a single huge frame evict the entire pool for small messages.
+    if (total_bytes > max_size_ ||
+      (!single_publisher_ && max_size_ >= 65536 && total_bytes > max_size_ / 2))
+    {
       return nullptr;
     }
+    const size_t cap = total_bytes - sizeof(BlockHeader);
 
-    const size_t shard_idx = thread_shard_index();
+    // A camera may move between executor threads. Always reuse its own free list.
+    const size_t shard_idx = single_publisher_ ? 0 : thread_shard_index();
     {
       std::lock_guard<std::mutex> guard(shards_[shard_idx].mutex);
-      auto & list = shards_[shard_idx].free_lists[cls];
-      if (!list.empty()) {
-        BlockHeader * hdr = list.back();
-        list.pop_back();
+      if (BlockHeader * hdr = pop_shard_class_locked(shards_[shard_idx], cls)) {
         return hdr;
       }
     }
 
-    if (!reserve_budget(cap)) {
-      if (BlockHeader * stolen = steal_exact(cls, shard_idx)) {
-        stolen->shard_idx = static_cast<uint8_t>(shard_idx);
-        return stolen;
+    if (!reserve_budget(total_bytes)) {
+      if (!single_publisher_) {
+        if (BlockHeader * stolen = steal_exact(cls, shard_idx)) {
+          stolen->shard_idx = static_cast<uint8_t>(shard_idx);
+          return stolen;
+        }
       }
-      evict_at_least(cap, shard_idx);
-      if (!reserve_budget(cap)) {
+      evict_at_least(total_bytes, shard_idx);
+      if (!reserve_budget(total_bytes)) {
         return nullptr;
       }
     }
 
     rcutils_allocator_t allocator = rcutils_get_default_allocator();
     auto * hdr = static_cast<BlockHeader *>(
-      allocator.allocate(sizeof(BlockHeader) + cap, allocator.state));
+      allocator.allocate(total_bytes, allocator.state));
     if (hdr == nullptr) {
-      total_size_.fetch_sub(cap, std::memory_order_relaxed);
+      total_size_.fetch_sub(total_bytes, std::memory_order_relaxed);
       return nullptr;
     }
     hdr->owner = this;
+    hdr->next = nullptr;
     hdr->capacity = cap;
     hdr->class_idx = static_cast<uint8_t>(cls);
     hdr->shard_idx = static_cast<uint8_t>(shard_idx);
     return hdr;
   }
 
-  void deallocate(BlockHeader * hdr)
+  // Return a block that was not wrapped via make_zbytes (BufferPool is still alive).
+  void deallocate_untracked(BlockHeader * hdr) noexcept
+  {
+    push_remote(shards_[hdr->shard_idx], hdr);
+  }
+
+  // Return a block wrapped via make_zbytes (lock-free fast path; safe past ~BufferPool).
+  void drop_in_flight(BlockHeader * hdr) noexcept
   {
     Shard & shard = shards_[hdr->shard_idx];
-    {
-      std::lock_guard<std::mutex> guard(shard.mutex);
-      if (shard.alive) {
-        shard.free_lists[hdr->class_idx].push_back(hdr);
-        return;
-      }
+    if (shard.alive_atomic.load(std::memory_order_acquire)) {
+      push_remote(shard, hdr);
+    } else {
+      total_size_.fetch_sub(hdr->capacity + sizeof(BlockHeader), std::memory_order_relaxed);
+      rcutils_allocator_t allocator = rcutils_get_default_allocator();
+      allocator.deallocate(hdr, allocator.state);
     }
-    total_size_.fetch_sub(hdr->capacity, std::memory_order_relaxed);
-    rcutils_allocator_t allocator = rcutils_get_default_allocator();
-    allocator.deallocate(hdr, allocator.state);
+    if (shard.in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      rcutils_allocator_t allocator = rcutils_get_default_allocator();
+      drain_all_uncontended(shard, allocator);
+      release_impl(1);
+    }
   }
 
   void shutdown_and_release()
   {
     rcutils_allocator_t allocator = rcutils_get_default_allocator();
-    std::vector<BlockHeader *> to_free;
+    size_t shards_released = 0;
     for (Shard & shard : shards_) {
-      std::lock_guard<std::mutex> guard(shard.mutex);
-      shard.alive = false;
-      for (auto & list : shard.free_lists) {
-        for (BlockHeader * hdr : list) {
-          to_free.push_back(hdr);
+      shard.alive_atomic.store(false, std::memory_order_release);
+      BlockHeader * local_copy[kPoolNumClasses];
+      BlockHeader * remote_copy[kPoolNumClasses];
+      {
+        std::lock_guard<std::mutex> guard(shard.mutex);
+        for (size_t c = 0; c < kPoolNumClasses; ++c) {
+          local_copy[c] = shard.local_free[c];
+          shard.local_free[c] = nullptr;
+          remote_copy[c] = shard.remote_free[c].exchange(nullptr, std::memory_order_acq_rel);
         }
-        list.clear();
+      }
+      for (size_t c = 0; c < kPoolNumClasses; ++c) {
+        free_list_chain(local_copy[c], allocator);
+        free_list_chain(remote_copy[c], allocator);
+      }
+      if (shard.in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        // Catch any push_remote() that raced between the drain above and alive_atomic=false.
+        drain_all_uncontended(shard, allocator);
+        ++shards_released;
       }
     }
-    for (BlockHeader * hdr : to_free) {
-      allocator.deallocate(hdr, allocator.state);
-    }
-    release();
+    release_impl(1 + shards_released);
   }
 
-  void release() noexcept
+  void release_impl(size_t count) noexcept
   {
-    if (refcount_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    if (live_shards_.fetch_sub(count, std::memory_order_acq_rel) == count) {
       delete this;
     }
   }
 
-  size_t max_size_;
-  std::atomic<size_t> total_size_{0};
-  std::atomic<size_t> refcount_{1};
+  const size_t max_size_;
+  const bool single_publisher_;
+  alignas(64) std::atomic<size_t> total_size_{0};
+  alignas(64) std::atomic<size_t> live_shards_{kPoolNumShards + 1};
   std::array<Shard, kPoolNumShards> shards_;
 };
 
@@ -478,8 +763,7 @@ void buffer_pool_release_context(void * context)
 {
   auto * hdr = static_cast<BufferPool::Impl::BlockHeader *>(context);
   BufferPool::Impl * owner = hdr->owner;
-  owner->deallocate(hdr);
-  owner->release();
+  owner->drop_in_flight(hdr);
 }
 
 namespace
@@ -508,6 +792,10 @@ BufferPool::BufferPool()
   impl_ = new Impl(max_size);
 }
 
+BufferPool::BufferPool(size_t image_pool_bytes)
+: impl_(new Impl(image_pool_bytes, true))
+{}
+
 ///=============================================================================
 BufferPool::~BufferPool()
 {
@@ -530,7 +818,7 @@ void BufferPool::deallocate(BufferPool::Buffer buffer)
   if (buffer.data == nullptr) {
     return;
   }
-  impl_->deallocate(Impl::header_from_data(buffer.data));
+  impl_->deallocate_untracked(Impl::header_from_data(buffer.data));
 }
 
 ///=============================================================================
@@ -545,7 +833,7 @@ zenoh::Bytes BufferPool::make_zbytes(BufferPool::Buffer buffer, size_t data_leng
     return bytes;
   }
   Impl::BlockHeader * hdr = Impl::header_from_data(buffer.data);
-  impl_->refcount_.fetch_add(1, std::memory_order_relaxed);
+  impl_->shards_[hdr->shard_idx].in_flight.fetch_add(1, std::memory_order_relaxed);
   if (::z_bytes_from_buf(
       zenoh::interop::as_owned_c_ptr(bytes), buffer.data, data_length,
       &buffer_pool_z_bytes_drop, hdr) != Z_OK)

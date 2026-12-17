@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fastcdr/exceptions/Exception.h>
 #include <fastcdr/FastBuffer.h>
 #include <rmw/get_topic_endpoint_info.h>
 
+#include <array>
 #include <chrono>
 #include <cinttypes>
 #include <cstring>
+#include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -62,15 +66,33 @@
 namespace
 {
 //==============================================================================
-const rosidl_message_type_support_t * find_message_type_support(
-  const rosidl_message_type_support_t * type_supports)
+template<typename TypeSupportT, typename GetHandleFn>
+const TypeSupportT * find_type_support(
+  const TypeSupportT * type_supports,
+  GetHandleFn get_handle)
 {
-  const rosidl_message_type_support_t * type_support = get_message_typesupport_handle(
-    type_supports, RMW_ZENOH_CPP_TYPESUPPORT_C);
+  RMW_CHECK_ARGUMENT_FOR_NULL(type_supports, nullptr);
+  const char * id = type_supports->typesupport_identifier;
+  if (id != nullptr &&
+    (id == RMW_ZENOH_CPP_TYPESUPPORT_CPP || id == RMW_ZENOH_CPP_TYPESUPPORT_C ||
+    std::strcmp(id, RMW_ZENOH_CPP_TYPESUPPORT_CPP) == 0 ||
+    std::strcmp(id, RMW_ZENOH_CPP_TYPESUPPORT_C) == 0))
+  {
+    return type_supports;
+  }
+
+  // Try the C++ typesupport first when the incoming identifier indicates C++
+  // (e.g. "rosidl_typesupport_cpp") to avoid the 1 KiB rcutils error-string copy
+  // on the C lookup miss.
+  const bool prefer_cpp = (id != nullptr && std::strstr(id, "cpp") != nullptr);
+  const char * first = prefer_cpp ? RMW_ZENOH_CPP_TYPESUPPORT_CPP : RMW_ZENOH_CPP_TYPESUPPORT_C;
+  const char * second = prefer_cpp ? RMW_ZENOH_CPP_TYPESUPPORT_C : RMW_ZENOH_CPP_TYPESUPPORT_CPP;
+
+  const TypeSupportT * type_support = get_handle(type_supports, first);
   if (!type_support) {
     rcutils_error_string_t prev_error_string = rcutils_get_error_string();
     rcutils_reset_error();
-    type_support = get_message_typesupport_handle(type_supports, RMW_ZENOH_CPP_TYPESUPPORT_CPP);
+    type_support = get_handle(type_supports, second);
     if (!type_support) {
       rcutils_error_string_t error_string = rcutils_get_error_string();
       rcutils_reset_error();
@@ -88,30 +110,49 @@ const rosidl_message_type_support_t * find_message_type_support(
 }
 
 //==============================================================================
+const rosidl_message_type_support_t * find_message_type_support(
+  const rosidl_message_type_support_t * type_supports)
+{
+  return find_type_support(type_supports, get_message_typesupport_handle);
+}
+
+//==============================================================================
 const rosidl_service_type_support_t * find_service_type_support(
   const rosidl_service_type_support_t * type_supports)
 {
-  const rosidl_service_type_support_t * type_support = get_service_typesupport_handle(
-    type_supports, RMW_ZENOH_CPP_TYPESUPPORT_C);
-  if (!type_support) {
-    rcutils_error_string_t prev_error_string = rcutils_get_error_string();
-    rcutils_reset_error();
-    type_support = get_service_typesupport_handle(
-      type_supports, RMW_ZENOH_CPP_TYPESUPPORT_CPP);
-    if (!type_support) {
-      rcutils_error_string_t error_string = rcutils_get_error_string();
-      rcutils_reset_error();
-      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
-        "Type support not from this implementation. Got:\n"
-        "    %s\n"
-        "    %s\n"
-        "while fetching it",
-        prev_error_string.str, error_string.str);
-      return nullptr;
+  return find_type_support(type_supports, get_service_typesupport_handle);
+}
+
+//==============================================================================
+struct CachedMessageTypeMeta
+{
+  const message_type_support_callbacks_t * callbacks{nullptr};
+  bool is_plain{false};
+  bool has_data{false};
+  uint32_t exact_plain_cdr_size{0};
+};
+
+const CachedMessageTypeMeta & get_cached_message_type_meta(
+  const message_type_support_callbacks_t * callbacks)
+{
+  static constexpr size_t kCacheSize = 16;
+  thread_local std::array<CachedMessageTypeMeta, kCacheSize> cache{};
+  thread_local size_t next_slot = 0;
+
+  for (const auto & entry : cache) {
+    if (entry.callbacks == callbacks) {
+      return entry;
     }
   }
 
-  return type_support;
+  rmw_zenoh_cpp::TypeSupport tss(callbacks);
+  CachedMessageTypeMeta & slot = cache[next_slot];
+  next_slot = (next_slot + 1) & (kCacheSize - 1);
+  slot.callbacks = callbacks;
+  slot.is_plain = tss.is_plain();
+  slot.has_data = tss.has_data();
+  slot.exact_plain_cdr_size = static_cast<uint32_t>(tss.exact_plain_cdr_size());
+  return slot;
 }
 
 }  // namespace
@@ -438,12 +479,22 @@ rmw_create_publisher(
     return nullptr;
   }
 
+  auto delete_pub_data = rcpputils::make_scope_exit(
+    [&node_data, rmw_publisher]() {
+      node_data->delete_pub_data(rmw_publisher);
+    });
+
   // Store PublisherData directly (matching subscription/client/service) to avoid
   // per-publish context and node map lookups and mutex acquisitions.
-  rmw_publisher->data = static_cast<void *>(node_data->get_pub_data(rmw_publisher).get());
+  auto pub_data = node_data->get_pub_data(rmw_publisher);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    pub_data,
+    "PublisherData not found.",
+    return nullptr);
+  rmw_publisher->data = static_cast<void *>(pub_data.get());
   rmw_publisher->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
   rmw_publisher->options = *publisher_options;
-  rmw_publisher->can_loan_messages = false;
+  rmw_publisher->can_loan_messages = pub_data->can_loan_messages();
   rmw_publisher->topic_name = rcutils_strdup(topic_name, *allocator);
   RMW_CHECK_FOR_NULL_WITH_MSG(
     rmw_publisher->topic_name,
@@ -455,6 +506,7 @@ rmw_create_publisher(
     });
 
   free_topic_name.cancel();
+  delete_pub_data.cancel();
   free_rmw_publisher.cancel();
 
   rmw_gid_t gid{};
@@ -514,10 +566,22 @@ rmw_borrow_loaned_message(
   const rosidl_message_type_support_t * type_support,
   void ** ros_message)
 {
-  static_cast<void>(publisher);
-  static_cast<void>(type_support);
-  static_cast<void>(ros_message);
-  return RMW_RET_UNSUPPORTED;
+  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    publisher,
+    publisher->implementation_identifier,
+    rmw_zenoh_cpp::rmw_zenoh_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RMW_CHECK_ARGUMENT_FOR_NULL(type_support, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
+  if (*ros_message != nullptr) {
+    RMW_SET_ERROR_MSG("ros_message pointer must be null when borrowing a loaned message");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  auto * pub_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    pub_data, "publisher_data is null", return RMW_RET_INVALID_ARGUMENT);
+  return pub_data->borrow_loaned_message(ros_message);
 }
 
 //==============================================================================
@@ -527,9 +591,17 @@ rmw_return_loaned_message_from_publisher(
   const rmw_publisher_t * publisher,
   void * loaned_message)
 {
-  static_cast<void>(publisher);
-  static_cast<void>(loaned_message);
-  return RMW_RET_UNSUPPORTED;
+  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    publisher,
+    publisher->implementation_identifier,
+    rmw_zenoh_cpp::rmw_zenoh_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  auto * pub_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    pub_data, "publisher_data is null", return RMW_RET_INVALID_ARGUMENT);
+  return pub_data->return_loaned_message(loaned_message);
 }
 
 //==============================================================================
@@ -566,10 +638,21 @@ rmw_publish_loaned_message(
   void * ros_message,
   rmw_publisher_allocation_t * allocation)
 {
-  static_cast<void>(publisher);
-  static_cast<void>(ros_message);
   static_cast<void>(allocation);
-  return RMW_RET_UNSUPPORTED;
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    publisher, "publisher handle is null",
+    return RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    publisher, publisher->implementation_identifier, rmw_zenoh_cpp::rmw_zenoh_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    ros_message, "ros message handle is null",
+    return RMW_RET_INVALID_ARGUMENT);
+  auto * pub_data = static_cast<rmw_zenoh_cpp::PublisherData *>(publisher->data);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    pub_data, "publisher_data is null",
+    return RMW_RET_INVALID_ARGUMENT);
+  return pub_data->publish_loaned_message(ros_message);
 }
 
 //==============================================================================
@@ -709,8 +792,10 @@ rmw_serialize(
   }
 
   auto callbacks = static_cast<const message_type_support_callbacks_t *>(ts->data);
-  auto tss = rmw_zenoh_cpp::TypeSupport(callbacks);
-  auto max_data_length = tss.get_estimated_serialized_size(ros_message, callbacks);
+  const CachedMessageTypeMeta & meta = get_cached_message_type_meta(callbacks);
+  const size_t max_data_length = meta.is_plain ?
+    meta.exact_plain_cdr_size :
+    (meta.has_data ? (4u + callbacks->get_serialized_size(ros_message)) : 5u);
   if (serialized_message->buffer_capacity < max_data_length) {
     if (rmw_serialized_message_resize(serialized_message, max_data_length) != RMW_RET_OK) {
       rmw_reset_error();
@@ -723,9 +808,15 @@ rmw_serialize(
     reinterpret_cast<char *>(serialized_message->buffer), max_data_length);
   rmw_zenoh_cpp::Cdr ser(buffer);
 
-  auto ret = tss.serialize_ros_message(ros_message, ser.get_cdr(), callbacks);
+  ser.get_cdr().serialize_encapsulation();
+  bool ret = true;
+  if (meta.has_data) {
+    ret = callbacks->cdr_serialize(ros_message, ser.get_cdr());
+  } else {
+    ser.get_cdr() << static_cast<uint8_t>(0);
+  }
   serialized_message->buffer_length = ser.get_serialized_data_length();
-  return ret == true ? RMW_RET_OK : RMW_RET_ERROR;
+  return ret ? RMW_RET_OK : RMW_RET_ERROR;
 }
 
 //==============================================================================
@@ -743,13 +834,34 @@ rmw_deserialize(
   }
 
   auto callbacks = static_cast<const message_type_support_callbacks_t *>(ts->data);
-  auto tss = rmw_zenoh_cpp::TypeSupport(callbacks);
+  const CachedMessageTypeMeta & meta = get_cached_message_type_meta(callbacks);
   eprosima::fastcdr::FastBuffer buffer(
     reinterpret_cast<char *>(serialized_message->buffer), serialized_message->buffer_length);
   rmw_zenoh_cpp::Cdr deser(buffer);
 
-  auto ret = tss.deserialize_ros_message(deser.get_cdr(), ros_message, callbacks);
-  return ret == true ? RMW_RET_OK : RMW_RET_ERROR;
+  try {
+    deser.get_cdr().read_encapsulation();
+    if (meta.has_data) {
+      return callbacks->cdr_deserialize(deser.get_cdr(), ros_message) ?
+             RMW_RET_OK : RMW_RET_ERROR;
+    }
+    uint8_t dump = 0;
+    deser.get_cdr() >> dump;
+    static_cast<void>(dump);
+    return RMW_RET_OK;
+  } catch (const eprosima::fastcdr::exception::Exception & e) {
+    const char * type_name = callbacks->message_name_ != nullptr ? callbacks->message_name_ : "";
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "Fast CDR exception deserializing message of type %s. %s",
+      type_name, e.what());
+    return RMW_RET_ERROR;
+  } catch (const std::exception & e) {
+    const char * type_name = callbacks->message_name_ != nullptr ? callbacks->message_name_ : "";
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "Exception deserializing message of type %s. %s",
+      type_name, e.what());
+    return RMW_RET_ERROR;
+  }
 }
 
 //==============================================================================
@@ -892,13 +1004,23 @@ rmw_create_subscription(
     return nullptr;
   }
 
+  auto delete_sub_data = rcpputils::make_scope_exit(
+    [&node_data, rmw_subscription]() {
+      node_data->delete_sub_data(rmw_subscription);
+    });
+
   // TODO(Yadunund): We cannot store the rmw_node_t * here since this type erased
   // subscription handle will be returned in the rmw_subscriptions_t in rmw_wait
   // from which we cannot obtain SubscriptionData.
-  rmw_subscription->data = static_cast<void *>(node_data->get_sub_data(rmw_subscription).get());
+  auto sub_data = node_data->get_sub_data(rmw_subscription);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    sub_data,
+    "SubscriptionData not found.",
+    return nullptr);
+  rmw_subscription->data = static_cast<void *>(sub_data.get());
   rmw_subscription->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
   rmw_subscription->options = *subscription_options;
-  rmw_subscription->can_loan_messages = false;
+  rmw_subscription->can_loan_messages = sub_data->can_loan_messages();
   rmw_subscription->is_cft_enabled = false;
   rmw_subscription->topic_name = rcutils_strdup(topic_name, *allocator);
   RMW_CHECK_FOR_NULL_WITH_MSG(
@@ -911,6 +1033,7 @@ rmw_create_subscription(
     });
 
   free_topic_name.cancel();
+  delete_sub_data.cancel();
   free_rmw_subscription.cancel();
 
   // rmw does not require GIDs for subscriptions, and GIDs in rmw_zenoh are not based on any ID of
@@ -1255,11 +1378,39 @@ rmw_take_loaned_message(
   bool * taken,
   rmw_subscription_allocation_t * allocation)
 {
-  static_cast<void>(subscription);
-  static_cast<void>(loaned_message);
-  static_cast<void>(taken);
   static_cast<void>(allocation);
-  return RMW_RET_UNSUPPORTED;
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription->topic_name, RMW_RET_ERROR);
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription->data, RMW_RET_ERROR);
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  if (*loaned_message != nullptr) {
+    RMW_SET_ERROR_MSG("loaned_message pointer must be null when taking a loaned message");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  RMW_CHECK_ARGUMENT_FOR_NULL(taken, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    subscription handle,
+    subscription->implementation_identifier, rmw_zenoh_cpp::rmw_zenoh_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  auto * sub_data = static_cast<rmw_zenoh_cpp::SubscriptionData *>(subscription->data);
+
+#if defined(TRACETOOLS_DISABLED)
+  return sub_data->take_loaned_message(loaned_message, taken, nullptr);
+#else
+  static const bool tracing_enabled = ros_trace_compile_status();
+  if (!tracing_enabled) {
+    return sub_data->take_loaned_message(loaned_message, taken, nullptr);
+  }
+  rmw_message_info_t message_info{};
+  rmw_ret_t ret = sub_data->take_loaned_message(loaned_message, taken, &message_info);
+  TRACEPOINT(
+    rmw_take,
+    static_cast<const void *>(subscription),
+    static_cast<const void *>(*loaned_message),
+    message_info.source_timestamp,
+    *taken);
+  return ret;
+#endif
 }
 
 //==============================================================================
@@ -1272,12 +1423,31 @@ rmw_take_loaned_message_with_info(
   rmw_message_info_t * message_info,
   rmw_subscription_allocation_t * allocation)
 {
-  static_cast<void>(subscription);
-  static_cast<void>(loaned_message);
-  static_cast<void>(taken);
-  static_cast<void>(message_info);
   static_cast<void>(allocation);
-  return RMW_RET_UNSUPPORTED;
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription->topic_name, RMW_RET_ERROR);
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription->data, RMW_RET_ERROR);
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  if (*loaned_message != nullptr) {
+    RMW_SET_ERROR_MSG("loaned_message pointer must be null when taking a loaned message");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  RMW_CHECK_ARGUMENT_FOR_NULL(taken, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(message_info, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    subscription handle,
+    subscription->implementation_identifier, rmw_zenoh_cpp::rmw_zenoh_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  auto * sub_data = static_cast<rmw_zenoh_cpp::SubscriptionData *>(subscription->data);
+
+  rmw_ret_t ret = sub_data->take_loaned_message(loaned_message, taken, message_info);
+  TRACEPOINT(
+    rmw_take,
+    static_cast<const void *>(subscription),
+    static_cast<const void *>(*loaned_message),
+    message_info->source_timestamp,
+    *taken);
+  return ret;
 }
 
 //==============================================================================
@@ -1287,9 +1457,15 @@ rmw_return_loaned_message_from_subscription(
   const rmw_subscription_t * subscription,
   void * loaned_message)
 {
-  static_cast<void>(subscription);
-  static_cast<void>(loaned_message);
-  return RMW_RET_UNSUPPORTED;
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription->data, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    subscription handle,
+    subscription->implementation_identifier, rmw_zenoh_cpp::rmw_zenoh_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  auto * sub_data = static_cast<rmw_zenoh_cpp::SubscriptionData *>(subscription->data);
+  return sub_data->return_loaned_message(loaned_message);
 }
 
 //==============================================================================
@@ -1393,10 +1569,19 @@ rmw_create_client(
     return nullptr;
   }
 
+  auto delete_client_data = rcpputils::make_scope_exit(
+    [&node_data, rmw_client]() {
+      node_data->delete_client_data(rmw_client);
+    });
+
   // TODO(Yadunund): We cannot store the rmw_node_t * here since this type erased
   // Client handle will be returned in the rmw_clients_t in rmw_wait
   // from which we cannot obtain ClientData.
   rmw_zenoh_cpp::ClientDataPtr client_data = node_data->get_client_data(rmw_client);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    client_data,
+    "ClientData not found.",
+    return nullptr);
   rmw_client->data = static_cast<void *>(client_data.get());
   rmw_client->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
   rmw_client->service_name = rcutils_strdup(service_name, *allocator);
@@ -1409,8 +1594,9 @@ rmw_create_client(
       allocator->deallocate(const_cast<char *>(rmw_client->service_name), allocator->state);
     });
 
-  free_rmw_client.cancel();
   free_service_name.cancel();
+  delete_client_data.cancel();
+  free_rmw_client.cancel();
 
   return rmw_client;
 }
@@ -1462,7 +1648,7 @@ rmw_send_request(
   RMW_CHECK_ARGUMENT_FOR_NULL(client, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(client->data, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_FOR_NULL_WITH_MSG(
-    client->service_name, "client has no service name", RMW_RET_INVALID_ARGUMENT);
+    client->service_name, "client has no service name", return RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     client,
     client->implementation_identifier,
@@ -1473,7 +1659,7 @@ rmw_send_request(
   RMW_CHECK_FOR_NULL_WITH_MSG(
     client_data,
     "Unable to retrieve client_data from client.",
-    RMW_RET_INVALID_ARGUMENT);
+    return RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_request, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(sequence_id, RMW_RET_INVALID_ARGUMENT);
 
@@ -1499,11 +1685,11 @@ rmw_take_response(
     rmw_zenoh_cpp::rmw_zenoh_identifier,
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   RMW_CHECK_FOR_NULL_WITH_MSG(
-    client->service_name, "client has no service name", RMW_RET_INVALID_ARGUMENT);
+    client->service_name, "client has no service name", return RMW_RET_INVALID_ARGUMENT);
   rmw_zenoh_cpp::ClientData * client_data =
     static_cast<rmw_zenoh_cpp::ClientData *>(client->data);
   RMW_CHECK_FOR_NULL_WITH_MSG(
-    client->data, "Unable to retrieve client_data from client.", RMW_RET_INVALID_ARGUMENT);
+    client_data, "Unable to retrieve client_data from client.", return RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_response, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(request_header, RMW_RET_INVALID_ARGUMENT);
 
@@ -1647,10 +1833,20 @@ rmw_create_service(
     return nullptr;
   }
 
+  auto delete_service_data = rcpputils::make_scope_exit(
+    [&node_data, rmw_service]() {
+      node_data->delete_service_data(rmw_service);
+    });
+
   // TODO(Yadunund): We cannot store the rmw_node_t * here since this type erased
   // Service handle will be returned in the rmw_services_t in rmw_wait
   // from which we cannot obtain ServiceData.
-  rmw_service->data = static_cast<void *>(node_data->get_service_data(rmw_service).get());
+  auto service_data = node_data->get_service_data(rmw_service);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    service_data,
+    "ServiceData not found.",
+    return nullptr);
+  rmw_service->data = static_cast<void *>(service_data.get());
   rmw_service->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
   rmw_service->service_name = rcutils_strdup(service_name, *allocator);
   RMW_CHECK_FOR_NULL_WITH_MSG(
@@ -1662,8 +1858,9 @@ rmw_create_service(
       allocator->deallocate(const_cast<char *>(rmw_service->service_name), allocator->state);
     });
 
-  free_rmw_service.cancel();
   free_service_name.cancel();
+  delete_service_data.cancel();
+  free_rmw_service.cancel();
 
   return rmw_service;
 }
@@ -1755,7 +1952,7 @@ rmw_send_response(
   RMW_CHECK_FOR_NULL_WITH_MSG(
     service->data,
     "Unable to retrieve service_data from service",
-    RMW_RET_INVALID_ARGUMENT);
+    return RMW_RET_INVALID_ARGUMENT);
   rmw_zenoh_cpp::ServiceData * service_data =
     static_cast<rmw_zenoh_cpp::ServiceData *>(service->data);
   RMW_CHECK_ARGUMENT_FOR_NULL(service_data, RMW_RET_INVALID_ARGUMENT);
@@ -1967,7 +2164,84 @@ rmw_destroy_wait_set(rmw_wait_set_t * wait_set)
 
 namespace
 {
+struct AttachCursor
+{
+  // group: 0=guard_conditions, 1=events, 2=subscriptions, 3=services, 4=clients, 5=all.
+  int group{0};
+  size_t index{0};
+  bool skip_wait{false};
+
+  bool is_before(int g, size_t i) const noexcept
+  {
+    return g < group || (g == group && i < index);
+  }
+};
+
 bool
+has_any_ready(
+  const rmw_subscriptions_t * const subscriptions,
+  const rmw_guard_conditions_t * const guard_conditions,
+  const rmw_services_t * const services,
+  const rmw_clients_t * const clients,
+  const rmw_events_t * const events) noexcept
+{
+  if (guard_conditions) {
+    for (size_t i = 0; i < guard_conditions->guard_condition_count; ++i) {
+      auto * gc =
+        static_cast<rmw_zenoh_cpp::GuardCondition *>(guard_conditions->guard_conditions[i]);
+      if (gc != nullptr && gc->is_triggered()) {
+        return true;
+      }
+    }
+  }
+
+  if (events) {
+    for (size_t i = 0; i < events->event_count; ++i) {
+      auto * event = static_cast<rmw_event_t *>(events->events[i]);
+      if (event == nullptr || event->data == nullptr) {
+        continue;
+      }
+      const rmw_zenoh_cpp::rmw_zenoh_event_type_t zt =
+        rmw_zenoh_cpp::zenoh_event_from_rmw_event(event->event_type);
+      auto * event_data = static_cast<rmw_zenoh_cpp::EventsManager *>(event->data);
+      if (zt != rmw_zenoh_cpp::ZENOH_EVENT_INVALID && event_data->has_event(zt)) {
+        return true;
+      }
+    }
+  }
+
+  if (subscriptions) {
+    for (size_t i = 0; i < subscriptions->subscriber_count; ++i) {
+      auto * sub_data =
+        static_cast<rmw_zenoh_cpp::SubscriptionData *>(subscriptions->subscribers[i]);
+      if (sub_data != nullptr && sub_data->has_data()) {
+        return true;
+      }
+    }
+  }
+
+  if (services) {
+    for (size_t i = 0; i < services->service_count; ++i) {
+      auto * serv_data = static_cast<rmw_zenoh_cpp::ServiceData *>(services->services[i]);
+      if (serv_data != nullptr && serv_data->has_data()) {
+        return true;
+      }
+    }
+  }
+
+  if (clients) {
+    for (size_t i = 0; i < clients->client_count; ++i) {
+      auto * client_data = static_cast<rmw_zenoh_cpp::ClientData *>(clients->clients[i]);
+      if (client_data != nullptr && client_data->has_data()) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+AttachCursor
 check_and_attach_condition(
   const rmw_subscriptions_t * const subscriptions,
   const rmw_guard_conditions_t * const guard_conditions,
@@ -1979,22 +2253,33 @@ check_and_attach_condition(
   // This function runs without wait_set_data->condition_mutex. Taking it here
   // deadlocks against the producers, so this function must never write
   // wait_set_data->triggered.
+  bool attached_any = false;
   if (guard_conditions) {
     for (size_t i = 0; i < guard_conditions->guard_condition_count; ++i) {
+      if (attached_any && wait_set_data->triggered.load(std::memory_order_relaxed)) {
+        return AttachCursor{0, i, true};
+      }
       rmw_zenoh_cpp::GuardCondition * gc =
         static_cast<rmw_zenoh_cpp::GuardCondition *>(guard_conditions->guard_conditions[i]);
       if (gc == nullptr) {
         continue;
       }
       if (gc->check_and_attach_condition_if_not(wait_set_data)) {
-        return true;
+        return AttachCursor{0, i, true};
       }
+      attached_any = true;
     }
   }
 
   if (events) {
     for (size_t i = 0; i < events->event_count; ++i) {
+      if (attached_any && wait_set_data->triggered.load(std::memory_order_relaxed)) {
+        return AttachCursor{1, i, true};
+      }
       auto event = static_cast<rmw_event_t *>(events->events[i]);
+      if (event == nullptr) {
+        continue;
+      }
       rmw_zenoh_cpp::rmw_zenoh_event_type_t zenoh_event_type =
         rmw_zenoh_cpp::zenoh_event_from_rmw_event(event->event_type);
       if (zenoh_event_type == rmw_zenoh_cpp::ZENOH_EVENT_INVALID) {
@@ -2010,50 +2295,63 @@ check_and_attach_condition(
       }
 
       if (event_data->queue_has_data_and_attach_condition_if_not(zenoh_event_type, wait_set_data)) {
-        return true;
+        return AttachCursor{1, i, true};
       }
+      attached_any = true;
     }
   }
 
   if (subscriptions) {
     for (size_t i = 0; i < subscriptions->subscriber_count; ++i) {
+      if (attached_any && wait_set_data->triggered.load(std::memory_order_relaxed)) {
+        return AttachCursor{2, i, true};
+      }
       rmw_zenoh_cpp::SubscriptionData * sub_data =
         static_cast<rmw_zenoh_cpp::SubscriptionData *>(subscriptions->subscribers[i]);
       if (sub_data == nullptr) {
         continue;
       }
       if (sub_data->queue_has_data_and_attach_condition_if_not(wait_set_data)) {
-        return true;
+        return AttachCursor{2, i, true};
       }
+      attached_any = true;
     }
   }
 
   if (services) {
     for (size_t i = 0; i < services->service_count; ++i) {
+      if (attached_any && wait_set_data->triggered.load(std::memory_order_relaxed)) {
+        return AttachCursor{3, i, true};
+      }
       auto serv_data = static_cast<rmw_zenoh_cpp::ServiceData *>(services->services[i]);
       if (serv_data == nullptr) {
         continue;
       }
       if (serv_data->queue_has_data_and_attach_condition_if_not(wait_set_data)) {
-        return true;
+        return AttachCursor{3, i, true};
       }
+      attached_any = true;
     }
   }
 
   if (clients) {
     for (size_t i = 0; i < clients->client_count; ++i) {
+      if (attached_any && wait_set_data->triggered.load(std::memory_order_relaxed)) {
+        return AttachCursor{4, i, true};
+      }
       rmw_zenoh_cpp::ClientData * client_data =
         static_cast<rmw_zenoh_cpp::ClientData *>(clients->clients[i]);
       if (client_data == nullptr) {
         continue;
       }
       if (client_data->queue_has_data_and_attach_condition_if_not(wait_set_data)) {
-        return true;
+        return AttachCursor{4, i, true};
       }
+      attached_any = true;
     }
   }
 
-  return false;
+  return AttachCursor{5, 0, false};
 }
 }  // namespace
 
@@ -2084,55 +2382,62 @@ rmw_wait(
   // rmw_wait should return *all* entities that have data available, and let the caller decide
   // how to handle them.
   //
-  // If there is no data currently available in any of the entities we were told to wait on,
-  // we attach a context-global condition variable to each entity, calculate a timeout based on
-  // wait_timeout, and then sleep on the condition variable.  If any of the entities has an event
-  // during that time, it will wake up from that sleep.
-  //
-  // If there is data currently available in one or more of the entities, then we'll skip attaching
-  // the condition variable, and skip the sleep, and instead just go to the last part.
-  //
-  // In the last part, we check every entity and see if there are conditions that make it ready.
-  // If that entity is not ready, then we set the pointer to it to nullptr in the wait set, which
-  // signals to the upper layers that it isn't ready.  If something is ready, then we leave it as
-  // a valid pointer.
-
+  // First run a lock-free pre-scan across atomic readiness flags; if anything is already ready
+  // (or wait_timeout is zero), skip touching condition_mutex and attaching/detaching altogether.
+  // Otherwise attach up to the first ready/triggered entity (tracked by AttachCursor), sleep if
+  // nothing became ready, and detach only the attached prefix in the final filter pass.
   const bool zero_timeout =
     (wait_timeout != nullptr && wait_timeout->sec == 0 && wait_timeout->nsec == 0);
-  if (!zero_timeout) {
-    {
-      // reset the trigger prior to attaching any entities
-      std::unique_lock<std::mutex> lock(wait_set_data->condition_mutex);
-      wait_set_data->triggered = false;
-    }
+  AttachCursor cursor{0, 0, false};
+  if (!zero_timeout &&
+    !has_any_ready(subscriptions, guard_conditions, services, clients, events))
+  {
+    // Wait sets are detached between rmw_wait() calls, so resetting triggered
+    // before attaching requires no mutex; each entity's attach mutex orders this
+    // store before any subsequent producer notification.
+    wait_set_data->triggered.store(false, std::memory_order_release);
 
     // We explicitly do not lock the condition_mutex here
     // This is fine, as the attachment returns atomically if a signal was ready
     // If anything triggers after that point, wait_set_data->triggered will be set
     // to true under mutex.
     // Note taking the mutex here leads to a deadlock.
-    bool skip_wait = check_and_attach_condition(
+    cursor = check_and_attach_condition(
       subscriptions, guard_conditions, services, clients, events, wait_set_data);
 
-    if (!skip_wait) {
+    if (!cursor.skip_wait) {
       // now it is safe to take the lock
       // if wait_set_data->triggered was set to true in between,
       // the wait on the conditional will instantly return.
       std::unique_lock<std::mutex> lock(wait_set_data->condition_mutex);
+      auto pred = [wait_set_data]() {
+          return wait_set_data->triggered.load(std::memory_order_acquire);
+        };
 
       // According to the RMW documentation, if wait_timeout is NULL that means
       // "wait forever", if it specified as 0 it means "never wait", and if it is anything else wait
       // for that amount of time.
       if (wait_timeout == nullptr) {
-        wait_set_data->condition_variable.wait(
-          lock, [wait_set_data]() {
-            return wait_set_data->triggered;
-          });
+        wait_set_data->condition_variable.wait(lock, pred);
       } else {
-        wait_set_data->condition_variable.wait_for(
-          lock,
-          std::chrono::nanoseconds(wait_timeout->nsec + RCUTILS_S_TO_NS(wait_timeout->sec)),
-          [wait_set_data]() {return wait_set_data->triggered;});
+        constexpr uint64_t kNsPerSec = 1000000000ULL;
+        const auto max_rel = std::chrono::steady_clock::time_point::max() -
+          std::chrono::steady_clock::now();
+        const int64_t max_rel_signed =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(max_rel).count();
+        const uint64_t max_rel_ns =
+          max_rel_signed > 0 ? static_cast<uint64_t>(max_rel_signed) : 0ULL;
+        if (wait_timeout->sec > max_rel_ns / kNsPerSec ||
+          wait_timeout->nsec >= max_rel_ns - wait_timeout->sec * kNsPerSec)
+        {
+          wait_set_data->condition_variable.wait(lock, pred);
+        } else {
+          wait_set_data->condition_variable.wait_for(
+            lock,
+            std::chrono::nanoseconds(
+              static_cast<int64_t>(wait_timeout->sec * kNsPerSec + wait_timeout->nsec)),
+            pred);
+        }
       }
     }
   }
@@ -2148,7 +2453,10 @@ rmw_wait(
       if (gc == nullptr) {
         continue;
       }
-      if (!gc->detach_condition_and_is_trigger_set(wait_set_data)) {
+      const bool ready = cursor.is_before(0, i) ?
+        gc->detach_condition_and_is_trigger_set(wait_set_data) :
+        gc->consume_trigger();
+      if (!ready) {
         // Setting to nullptr lets rcl know that this guard condition is not ready
         guard_conditions->guard_conditions[i] = nullptr;
       } else {
@@ -2160,6 +2468,9 @@ rmw_wait(
   if (events) {
     for (size_t i = 0; i < events->event_count; ++i) {
       auto event = static_cast<rmw_event_t *>(events->events[i]);
+      if (event == nullptr) {
+        continue;
+      }
       auto event_data = static_cast<rmw_zenoh_cpp::EventsManager *>(event->data);
       if (event_data == nullptr) {
         continue;
@@ -2171,7 +2482,10 @@ rmw_wait(
         continue;
       }
 
-      if (event_data->detach_condition_and_event_queue_is_empty(zenoh_event_type, wait_set_data)) {
+      const bool is_empty = cursor.is_before(1, i) ?
+        event_data->detach_condition_and_event_queue_is_empty(zenoh_event_type, wait_set_data) :
+        !event_data->has_event(zenoh_event_type);
+      if (is_empty) {
         // Setting to nullptr lets rcl know that this subscription is not ready
         events->events[i] = nullptr;
       } else {
@@ -2187,7 +2501,10 @@ rmw_wait(
       if (sub_data == nullptr) {
         continue;
       }
-      if (sub_data->detach_condition_and_queue_is_empty(wait_set_data)) {
+      const bool is_empty = cursor.is_before(2, i) ?
+        sub_data->detach_condition_and_queue_is_empty(wait_set_data) :
+        !sub_data->has_data();
+      if (is_empty) {
         // Setting to nullptr lets rcl know that this subscription is not ready
         subscriptions->subscribers[i] = nullptr;
       } else {
@@ -2203,7 +2520,10 @@ rmw_wait(
         continue;
       }
 
-      if (serv_data->detach_condition_and_queue_is_empty(wait_set_data)) {
+      const bool is_empty = cursor.is_before(3, i) ?
+        serv_data->detach_condition_and_queue_is_empty(wait_set_data) :
+        !serv_data->has_data();
+      if (is_empty) {
         // Setting to nullptr lets rcl know that this service is not ready
         services->services[i] = nullptr;
       } else {
@@ -2220,7 +2540,10 @@ rmw_wait(
         continue;
       }
 
-      if (client_data->detach_condition_and_queue_is_empty(wait_set_data)) {
+      const bool is_empty = cursor.is_before(4, i) ?
+        client_data->detach_condition_and_queue_is_empty(wait_set_data) :
+        !client_data->has_data();
+      if (is_empty) {
         // Setting to nullptr lets rcl know that this client is not ready
         clients->clients[i] = nullptr;
       } else {

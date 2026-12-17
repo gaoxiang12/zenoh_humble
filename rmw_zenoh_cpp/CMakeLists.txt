@@ -1,11 +1,24 @@
 cmake_minimum_required(VERSION 3.8)
 project(rmw_zenoh_cpp)
 
+# Default to Release when no build type is specified on single-config generators.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  message(STATUS "Setting build type to 'Release' as none was specified.")
+  set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Choose the type of build." FORCE)
+endif()
+
 # Default to C++17
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
 endif()
+
+if(POLICY CMP0069)
+  cmake_policy(SET CMP0069 NEW)
+endif()
+
+option(RMW_ZENOH_ENABLE_LTO "Enable interprocedural optimization (LTO) for rmw_zenoh_cpp" OFF)
+option(RMW_ZENOH_DISABLE_TRACETOOLS "Disable tracetools tracepoints in rmw_zenoh_cpp" OFF)
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
@@ -84,7 +97,18 @@ target_compile_definitions(rmw_zenoh_cpp
     RMW_VERSION_MAJOR=${rmw_VERSION_MAJOR}
     RMW_VERSION_MINOR=${rmw_VERSION_MINOR}
     RMW_VERSION_PATCH=${rmw_VERSION_PATCH}
+    $<$<BOOL:${RMW_ZENOH_DISABLE_TRACETOOLS}>:TRACETOOLS_DISABLED>
 )
+
+if(RMW_ZENOH_ENABLE_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT _rmw_zenoh_ipo_supported OUTPUT _rmw_zenoh_ipo_error)
+  if(_rmw_zenoh_ipo_supported)
+    set_property(TARGET rmw_zenoh_cpp PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+  else()
+    message(WARNING "RMW_ZENOH_ENABLE_LTO requested but IPO is not supported: ${_rmw_zenoh_ipo_error}")
+  endif()
+endif()
 
 ament_export_targets(export_rmw_zenoh_cpp)
 
@@ -93,6 +117,19 @@ register_rmw_implementation(
   "cpp:rosidl_typesupport_cpp:rosidl_typesupport_fastrtps_cpp:rosidl_typesupport_introspection_cpp")
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_image_pool
+    test/test_image_pool.cpp
+    src/detail/logging.cpp
+    src/detail/zenoh_config.cpp
+    src/detail/zenoh_utils.cpp)
+  target_include_directories(test_image_pool PRIVATE src/detail)
+  target_link_libraries(test_image_pool
+    ament_index_cpp::ament_index_cpp
+    rcutils::rcutils
+    rmw::rmw
+    zenohcxx::zenohc)
+
   find_package(ament_cmake_copyright REQUIRED)
   find_package(ament_cmake_cpplint REQUIRED)
   find_package(ament_cmake_lint_cmake REQUIRED)

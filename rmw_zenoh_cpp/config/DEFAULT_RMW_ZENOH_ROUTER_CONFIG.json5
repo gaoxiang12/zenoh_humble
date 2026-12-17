@@ -656,8 +656,8 @@
             real_time: 2,
             interactive_high: 2,
             interactive_low: 2,
-            data_high: 2,
-            data: 2,
+            data_high: 4,
+            data: 8,
             data_low: 2,
             background: 2,
           },
@@ -705,7 +705,7 @@
         /// For very high throughput scenarios, the rx_buffer_size can be increased to accommodate
         /// more in-flight data. This is particularly relevant when dealing with large messages.
         /// E.g. for 16MiB rx_buffer_size set the value to: 16777216.
-        buffer_size: 65535,
+        buffer_size: 262144,
         /// Maximum size of the defragmentation buffer at receiver end.
         /// Fragmented messages that are larger than the configured size will be dropped.
         /// The default value is 1GiB. This would work in most scenarios.
@@ -784,8 +784,8 @@
           ///              a node could publish (24MiB), and having place for 2 messages in flight.
           pool_size: 50331648,
           /// Allow optimization for messages equal or larger than this threshold in bytes (default `3072`).
-          /// ROS setting: lower the threshold to 512 bytes for further SHM optimization
-          message_size_threshold: 512,
+          /// ROS setting: balance SHM descriptor/GC overhead against copy cost (Zenoh default is 3072).
+          message_size_threshold: 4096,
           /// The categories of messages the *implicit* SHM optimization is applied to,
           /// i.e. for which a large enough regular payload is automatically copied into
           /// shared memory (default: "put", "query", "reply").

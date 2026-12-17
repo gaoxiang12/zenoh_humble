@@ -16,6 +16,8 @@
 
 #include <rcutils/env.h>
 
+#include <charconv>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -47,6 +49,9 @@ static const char * router_check_attempts_envar = "ZENOH_ROUTER_CHECK_ATTEMPTS";
 static const char * zenoh_shm_alloc_size_envar = "ZENOH_SHM_ALLOC_SIZE";
 static const char * zenoh_shm_message_size_threshold_envar = "ZENOH_SHM_MESSAGE_SIZE_THRESHOLD";
 static const char * zenoh_disable_graph_cache_envar = "RMW_ZENOH_DISABLE_GRAPH_CACHE";
+static const char * zenoh_express_envar = "RMW_ZENOH_EXPRESS";
+static const char * zenoh_shm_rpc_envar = "RMW_ZENOH_SHM_RPC";
+static const char * zenoh_loaned_shm_pool_size_envar = "RMW_ZENOH_LOANED_SHM_POOL_SIZE_BYTES";
 /// Allow users to override the configuration using key-value pairs.
 /// The supporting syntax is "key1=value2;key2=value2;...". For instance,
 /// ZENOH_CONFIG_OVERRIDE='listen/endpoints=["tcp/127.0.0.1:7448"];scouting/multicast/enabled=true'
@@ -232,6 +237,68 @@ bool zenoh_disable_graph_cache()
   }
   return (envar_value[0] == '1' && envar_value[1] == '\0') ||
          std::string(envar_value) == "true";
+}
+
+///=============================================================================
+bool zenoh_enable_express()
+{
+  const char * envar_value = nullptr;
+  if (NULL != rcutils_get_env(zenoh_express_envar, &envar_value) ||
+    envar_value == nullptr)
+  {
+    return false;
+  }
+  return (envar_value[0] == '1' && envar_value[1] == '\0') ||
+         std::string(envar_value) == "true";
+}
+
+///=============================================================================
+bool zenoh_enable_shm_rpc()
+{
+  const char * envar_value = nullptr;
+  if (NULL != rcutils_get_env(zenoh_shm_rpc_envar, &envar_value) ||
+    envar_value == nullptr || envar_value[0] == '\0')
+  {
+    return true;
+  }
+  return !((envar_value[0] == '0' && envar_value[1] == '\0') ||
+         std::string(envar_value) == "false");
+}
+
+///=============================================================================
+std::optional<size_t> zenoh_loaned_shm_pool_size()
+{
+  const char * envar_value = nullptr;
+  if (NULL != rcutils_get_env(zenoh_loaned_shm_pool_size_envar, &envar_value) ||
+    envar_value == nullptr || envar_value[0] == '\0')
+  {
+    return std::nullopt;
+  }
+  const auto read_value = std::strtoull(envar_value, nullptr, 10);
+  if (read_value > 0 && read_value <= std::numeric_limits<size_t>::max()) {
+    return static_cast<size_t>(read_value);
+  }
+  return std::nullopt;
+}
+
+size_t zenoh_image_pool_size()
+{
+  constexpr char name[] = "RMW_ZENOH_IMAGE_POOL_SIZE_BYTES";
+  const char * value = nullptr;
+  if (rcutils_get_env(name, &value) != nullptr || value == nullptr || *value == '\0') {
+    return 0;
+  }
+  size_t bytes = 0;
+  const char * end = value + std::strlen(value);
+  const auto parsed = std::from_chars(value, end, bytes);
+  if (parsed.ec != std::errc{} || parsed.ptr != end ||
+    bytes > static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()))
+  {
+    RMW_ZENOH_LOG_WARN_NAMED(
+      "rmw_zenoh_cpp", "Invalid %s, using the session pools.", name);
+    return 0;
+  }
+  return bytes;
 }
 
 }  // namespace rmw_zenoh_cpp

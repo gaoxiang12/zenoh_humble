@@ -29,10 +29,12 @@ namespace rmw_zenoh_cpp
 {
 ///=============================================================================
 TypeSupport::TypeSupport()
-: max_size_bound_(false), is_plain_(false), type_size_(0) {}
+: max_size_bound_(false), is_plain_(false), members_(nullptr), has_data_(false),
+  type_size_(0), exact_plain_data_size_(0), exact_plain_cdr_size_(0) {}
 
 TypeSupport::TypeSupport(const message_type_support_callbacks_t * members)
-: max_size_bound_(false), is_plain_(false), type_size_(0)
+: max_size_bound_(false), is_plain_(false), members_(nullptr), has_data_(false),
+  type_size_(0), exact_plain_data_size_(0), exact_plain_cdr_size_(0)
 {
   set_members(members);
 }
@@ -40,11 +42,6 @@ TypeSupport::TypeSupport(const message_type_support_callbacks_t * members)
 void TypeSupport::set_name(const char * name)
 {
   topic_data_type_name_ = std::string(name);
-}
-
-const char * TypeSupport::get_name() const
-{
-  return topic_data_type_name_.c_str();
 }
 
 void TypeSupport::set_members(const message_type_support_callbacks_t * members)
@@ -71,7 +68,9 @@ void TypeSupport::set_members(const message_type_support_callbacks_t * members)
   }
 
   // Total size is encapsulation size + data size
-  type_size_ = 4 + data_size;
+  exact_plain_data_size_ = data_size;
+  exact_plain_cdr_size_ = 4 + data_size;
+  type_size_ = exact_plain_cdr_size_;
   // Account for RTPS submessage alignment
   type_size_ = (type_size_ + 3) & ~3;
 }
@@ -80,7 +79,7 @@ void TypeSupport::set_members(const message_type_support_callbacks_t * members)
 size_t TypeSupport::get_estimated_serialized_size(const void * ros_message, const void * impl) const
 {
   if (is_plain_) {
-    return type_size_;
+    return exact_plain_cdr_size_;
   }
 
   assert(ros_message);
@@ -97,6 +96,9 @@ size_t TypeSupport::get_exact_serialized_size(const void * ros_message, const vo
 {
   if (!has_data_) {
     return 5;
+  }
+  if (is_plain_) {
+    return exact_plain_cdr_size_;
   }
 
   assert(ros_message);

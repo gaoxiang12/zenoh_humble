@@ -52,7 +52,26 @@ public:
 
   void set_name(const char * name);
 
-  const char * get_name() const;
+  const char * get_name() const noexcept {return topic_data_type_name_.c_str();}
+
+  bool is_plain() const noexcept {return is_plain_;}
+
+  bool has_data() const noexcept {return has_data_;}
+
+  /// Exact CDR payload size in bytes excluding the 4-byte encapsulation header
+  /// (1 for an empty plain message). Valid when is_plain() is true.
+  size_t exact_plain_data_size() const noexcept {return exact_plain_data_size_;}
+
+  /// Exact CDR payload size in bytes including the 4-byte encapsulation header.
+  /// Valid when is_plain() is true.
+  size_t exact_plain_cdr_size() const noexcept {return exact_plain_cdr_size_;}
+
+  /// Exact plain payload size rounded up to 8 bytes so loaned buffers cover
+  /// trailing C/C++ struct padding of any ROS 2 primitive alignment (<= 8).
+  size_t padded_plain_data_size() const noexcept
+  {
+    return (static_cast<size_t>(exact_plain_data_size_) + 7u) & ~size_t{7u};
+  }
 
   size_t get_estimated_serialized_size(const void * ros_message, const void * impl) const;
 
@@ -79,6 +98,8 @@ private:
   bool has_data_;
 
   uint32_t type_size_;
+  uint32_t exact_plain_data_size_;
+  uint32_t exact_plain_cdr_size_;
 
   std::string topic_data_type_name_;
 };

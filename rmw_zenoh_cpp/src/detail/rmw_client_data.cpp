@@ -17,15 +17,16 @@
 #include <fastcdr/FastBuffer.h>
 
 #include <array>
+#include <atomic>
 #include <cinttypes>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 #include <zenoh.hxx>
 
@@ -33,18 +34,99 @@
 #include "cdr.hpp"
 #include "liveliness_utils.hpp"
 #include "logging_macros.hpp"
-#include "message_type_support.hpp"
 #include "qos.hpp"
 #include "rmw_context_impl_s.hpp"
+#include "zenoh_config.hpp"
 
 #include "rcpputils/scope_exit.hpp"
 
 #include "rmw/error_handling.h"
-#include "rmw/get_topic_endpoint_info.h"
 #include "rmw/impl/cpp/macros.hpp"
 
 namespace rmw_zenoh_cpp
 {
+struct ClientData::ReplyContext
+{
+  explicit ReplyContext(std::weak_ptr<ClientData> client_wp)
+  : wp(std::move(client_wp))
+  {}
+
+  std::weak_ptr<ClientData> wp;
+  std::atomic<size_t> refcount{1};
+
+  void release() noexcept
+  {
+    if (refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      delete this;
+    }
+  }
+};
+
+namespace
+{
+extern "C" void client_reply_c_call(struct z_loaned_reply_t * reply, void * context)
+{
+  if (reply == nullptr || context == nullptr) {
+    return;
+  }
+  const zenoh::Reply & cpp_reply = zenoh::interop::as_owned_cpp_ref<zenoh::Reply>(reply);
+  ClientData::on_reply_trampoline(cpp_reply, context);
+}
+
+extern "C" void client_reply_c_drop(void * context)
+{
+  if (context != nullptr) {
+    static_cast<ClientData::ReplyContext *>(context)->release();
+  }
+}
+}  // namespace
+
+///=============================================================================
+void ClientData::on_reply_trampoline(const zenoh::Reply & reply, void * context)
+{
+  auto * ctx = static_cast<ReplyContext *>(context);
+  if (!reply.is_ok()) {
+    auto reply_err_str = reply.get_err().get_payload().as_string();
+    auto locked_client_data = ctx->wp.lock();
+    if (locked_client_data != nullptr && locked_client_data->entity_ != nullptr) {
+      const auto & topic_info = locked_client_data->entity_->topic_info();
+      if (topic_info.has_value()) {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp",
+          "z_reply_is_ok returned False Reason: %s for service '%s'",
+          reply_err_str.c_str(), topic_info->name_.c_str());
+      } else {
+        RMW_ZENOH_LOG_ERROR_NAMED(
+          "rmw_zenoh_cpp",
+          "z_reply_is_ok returned False Reason: %s",
+          reply_err_str.c_str());
+      }
+    } else {
+      RMW_ZENOH_LOG_ERROR_NAMED(
+        "rmw_zenoh_cpp",
+        "z_reply_is_ok returned False Reason: %s",
+        reply_err_str.c_str());
+    }
+    return;
+  }
+
+  auto client_data = ctx->wp.lock();
+  if (client_data == nullptr) {
+    const std::string_view ke = reply.get_ok().get_keyexpr().as_string_view();
+    RMW_ZENOH_LOG_ERROR_NAMED(
+      "rmw_zenoh_cpp",
+      "Unable to obtain ClientData from data for %.*s.",
+      static_cast<int>(ke.size()), ke.data());
+    return;
+  }
+
+  if (client_data->is_shutdown()) {
+    return;
+  }
+
+  client_data->add_new_reply(ZenohReply(reply, get_system_time_in_ns()));
+}
+
 ///=============================================================================
 std::shared_ptr<ClientData> ClientData::make(
   std::shared_ptr<zenoh::Session> session,
@@ -57,7 +139,6 @@ std::shared_ptr<ClientData> ClientData::make(
   const rosidl_service_type_support_t * type_support,
   const rmw_qos_profile_t * qos_profile)
 {
-  // Adapt any 'best available' QoS options
   rmw_qos_profile_t adapted_qos_profile = *qos_profile;
   rmw_ret_t ret = QoS::get().best_available_qos(
     nullptr, nullptr, &adapted_qos_profile, nullptr);
@@ -71,12 +152,9 @@ std::shared_ptr<ClientData> ClientData::make(
     service_members->request_members_->data);
   auto response_members = static_cast<const message_type_support_callbacks_t *>(
     service_members->response_members_->data);
-  auto request_type_support = std::make_shared<RequestTypeSupport>(service_members);
-  auto response_type_support = std::make_shared<ResponseTypeSupport>(service_members);
+  auto request_type_support = std::make_unique<RequestTypeSupport>(service_members);
+  auto response_type_support = std::make_unique<ResponseTypeSupport>(service_members);
 
-  // Note: Service request/response types will contain a suffix Request_ or Response_.
-  // We remove the suffix when appending the type to the liveliness tokens for
-  // better reusability within GraphCache.
   std::string service_type = request_type_support->get_name();
   size_t suffix_substring_position = service_type.rfind("Request_");
   if (std::string::npos != suffix_substring_position) {
@@ -89,8 +167,6 @@ std::shared_ptr<ClientData> ClientData::make(
     return nullptr;
   }
 
-  // Humble doesn't support type hash, but we leave it in place as a constant so we don't have to
-  // change the graph and liveliness token code.
   const char * type_hash_c_str = "TypeHashNotSupported";
 
   std::size_t domain_id = node_info.domain_id_;
@@ -118,83 +194,138 @@ std::shared_ptr<ClientData> ClientData::make(
   zenoh::KeyExpr querier_ke(entity->topic_info()->topic_keyexpr_);
   auto options = zenoh::Session::QuerierOptions::create_default();
   options.target = Z_QUERY_TARGET_ALL_COMPLETE;
-  // Among action-related services, only get_result usually requires a long response time.
-  // In most scenarios, a shorter timeout is sufficient and helps prevent excessive waiting
-  // in case a service reply is missed.
+  options.is_express = zenoh_enable_express();
   if (querier_ke.intersects(zenoh::KeyExpr("**/_action/get_result/**"))) {
-    // The default timeout for a z_get query is 10 seconds and if a response is not received within
-    // this window, the queryable will return an invalid reply. However, it is common for actions,
-    // which are implemented using services, to take an extended duration to complete. Hence, we set
-    // the timeout_ms to the largest supported value to account for most realistic scenarios.
     options.timeout_ms = std::numeric_limits<uint64_t>::max();
   }
-  // Latest consolidation guarantees unicity of replies for the same key expression,
-  // which optimizes bandwidth. The default is "None", which imples replies may come in any order
-  // and any number.
   options.consolidation = zenoh::ConsolidationMode::Z_CONSOLIDATION_MODE_NONE;
-  auto querier = session->declare_querier(querier_ke, std::move(options));
 
-  std::shared_ptr<ClientData> client_data = std::shared_ptr<ClientData>(
-    new ClientData{
-      node,
-      client,
-      entity,
-      session,
-      std::move(querier),
-      request_members,
-      response_members,
-      request_type_support,
-      response_type_support
-    });
-
-  return client_data;
-}
-
-///=============================================================================
-ClientData::ClientData(
-  const rmw_node_t * rmw_node,
-  const rmw_client_t * rmw_client,
-  std::shared_ptr<liveliness::Entity> entity,
-  std::shared_ptr<zenoh::Session> sess,
-  zenoh::Querier querier,
-  const void * request_type_support_impl,
-  const void * response_type_support_impl,
-  std::shared_ptr<RequestTypeSupport> request_type_support,
-  std::shared_ptr<ResponseTypeSupport> response_type_support)
-: rmw_node_(rmw_node),
-  rmw_client_(rmw_client),
-  entity_(std::move(entity)),
-  sess_(std::move(sess)),
-  querier_(std::move(querier)),
-  request_type_support_impl_(request_type_support_impl),
-  response_type_support_impl_(response_type_support_impl),
-  request_type_support_(request_type_support),
-  response_type_support_(response_type_support),
-  sequence_number_(1),
-  is_shutdown_(false),
-  initialized_(false)
-{
-  if (rmw_node_ != nullptr && rmw_node_->context != nullptr &&
-    rmw_node_->context->impl != nullptr)
-  {
-    auto * context_impl = static_cast<rmw_context_impl_s *>(rmw_node_->context->impl);
-    buffer_pool_ = context_impl->serialization_buffer_pool();
+  zenoh::ZResult result = Z_OK;
+  auto querier = session->declare_querier(querier_ke, std::move(options), &result);
+  if (result != Z_OK) {
+    RMW_SET_ERROR_MSG("unable to create zenoh querier");
+    return nullptr;
   }
 
-  std::string liveliness_keyexpr = this->entity_->liveliness_keyexpr();
-  zenoh::ZResult result;
-  this->token_ = sess_->liveliness_declare_token(
-    zenoh::KeyExpr(liveliness_keyexpr),
+  auto token = session->liveliness_declare_token(
+    zenoh::KeyExpr(entity->liveliness_keyexpr()),
     zenoh::Session::LivelinessDeclarationOptions::create_default(),
     &result);
   if (result != Z_OK) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Unable to create liveliness token for the client.");
-    throw std::runtime_error("Unable to create liveliness token for the client.");
+    return nullptr;
   }
 
-  initialized_ = true;
+  auto client_data = std::make_shared<ClientData>(
+    PassKey{},
+    node,
+    client,
+    std::move(entity),
+    std::move(session),
+    std::move(querier),
+    std::move(token),
+    request_members,
+    response_members,
+    std::move(request_type_support),
+    std::move(response_type_support));
+
+  if (!client_data->init_reply_context()) {
+    return nullptr;
+  }
+  return client_data;
+}
+
+///=============================================================================
+ClientData::ClientData(
+  PassKey,
+  const rmw_node_t * rmw_node,
+  const rmw_client_t * rmw_client,
+  std::shared_ptr<liveliness::Entity> entity,
+  std::shared_ptr<zenoh::Session> sess,
+  zenoh::Querier querier,
+  zenoh::LivelinessToken token,
+  const void * request_type_support_impl,
+  const void * response_type_support_impl,
+  std::unique_ptr<RequestTypeSupport> request_type_support,
+  std::unique_ptr<ResponseTypeSupport> response_type_support)
+: rmw_node_(rmw_node),
+  rmw_client_(rmw_client),
+  entity_(std::move(entity)),
+  attachment_template_(AttachmentData::make_template(entity_->copy_gid())),
+  sess_(std::move(sess)),
+  querier_(std::move(querier)),
+  token_(std::move(token)),
+  request_type_support_impl_(request_type_support_impl),
+  response_type_support_impl_(response_type_support_impl),
+  request_type_support_(std::move(request_type_support)),
+  response_type_support_(std::move(response_type_support)),
+  reply_queue_(
+    entity_->topic_info()->qos_.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL,
+    entity_->topic_info()->qos_.depth),
+  sequence_number_(1),
+  is_shutdown_(false)
+{
+  if (rmw_node_ != nullptr && rmw_node_->context != nullptr &&
+    rmw_node_->context->impl != nullptr)
+  {
+    auto * context_impl = static_cast<rmw_context_impl_s *>(rmw_node_->context->impl);
+    shm_ = context_impl->shm();
+    shm_rpc_enabled_ = (shm_ != nullptr) && zenoh_enable_shm_rpc();
+    buffer_pool_ = context_impl->serialization_buffer_pool();
+  }
+}
+
+///=============================================================================
+bool ClientData::init_reply_context()
+{
+  reply_ctx_ = new (std::nothrow) ReplyContext(shared_from_this());
+  if (reply_ctx_ == nullptr) {
+    RMW_SET_ERROR_MSG("failed to allocate client reply context");
+    return false;
+  }
+  return true;
+}
+
+///=============================================================================
+bool ClientData::try_enter_io() noexcept
+{
+  const size_t prev = in_flight_.fetch_add(1, std::memory_order_acquire);
+  if ((prev & kShutdownBit) != 0) {
+    leave_io();
+    return false;
+  }
+  return true;
+}
+
+///=============================================================================
+void ClientData::leave_io() noexcept
+{
+  const size_t prev = in_flight_.fetch_sub(1, std::memory_order_release);
+  if (prev == (kShutdownBit | 1)) {
+    std::lock_guard<std::mutex> lock(shutdown_mutex_);
+    shutdown_cv_.notify_all();
+  }
+}
+
+///=============================================================================
+std::optional<zenoh::ZShmMut> ClientData::try_allocate_shm(size_t size)
+{
+  if (!shm_rpc_enabled_ || shm_ == nullptr || size == 0 || size < shm_->msgsize_threshold) {
+    return std::nullopt;
+  }
+  if (shm_->has_cached_provider()) {
+    return shm_->allocate_cached(size);
+  }
+  if (!try_enter_io()) {
+    return std::nullopt;
+  }
+  auto guard = rcpputils::make_scope_exit([this]() {leave_io();});
+  if (sess_ == nullptr) {
+    return std::nullopt;
+  }
+  return shm_->allocate(*sess_, size);
 }
 
 ///=============================================================================
@@ -206,9 +337,6 @@ const liveliness::TopicInfo & ClientData::topic_info() const
 ///=============================================================================
 bool ClientData::liveliness_is_valid() const
 {
-  // The z_check function is now internal in zenoh-1.0.0 so we assume
-  // the liveliness token is still initialized as long as this entity has
-  // not been shutdown.
   return !is_shutdown_.load(std::memory_order_acquire);
 }
 
@@ -219,30 +347,24 @@ std::array<uint8_t, 16> ClientData::copy_gid() const
 }
 
 ///=============================================================================
-void ClientData::add_new_reply(std::unique_ptr<ZenohReply> reply)
+void ClientData::add_new_reply(ZenohReply && reply)
 {
-  // Declared before lock so evicted reply payload is destroyed outside mutex_.
-  std::unique_ptr<ZenohReply> evicted;
+  std::optional<ZenohReply> evicted;
   std::unique_lock<std::mutex> lock(mutex_);
-  const rmw_qos_profile_t adapted_qos_profile =
-    entity_->topic_info().value().qos_;
-  if (adapted_qos_profile.history != RMW_QOS_POLICY_HISTORY_KEEP_ALL &&
-    reply_queue_.size() >= adapted_qos_profile.depth &&
-    !reply_queue_.empty())
-  {
-    // Log warning if message is discarded due to hitting the queue depth
+  if (is_shutdown_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const rmw_qos_profile_t & adapted_qos_profile = entity_->topic_info().value().qos_;
+  if (reply_queue_.push_back(std::move(reply), evicted)) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
-      "Query queue depth of %ld reached, discarding oldest Query "
+      "Query queue depth of %zu reached, discarding oldest Query "
       "for client for %s",
       adapted_qos_profile.depth,
       this->entity_->topic_info().value().topic_keyexpr_.c_str());
-    evicted = std::move(reply_queue_.front());
-    reply_queue_.pop_front();
   }
-  reply_queue_.emplace_back(std::move(reply));
+  has_data_.store(true, std::memory_order_release);
 
-  // Notify wait sets under mutex_, then trigger user callback without holding mutex_.
   wait_set_data_.notify_all();
   lock.unlock();
   data_callback_mgr_.trigger_callback();
@@ -255,31 +377,53 @@ rmw_ret_t ClientData::take_response(
   bool * taken)
 {
   *taken = false;
+  if (!has_data_.load(std::memory_order_acquire)) {
+    return RMW_RET_OK;
+  }
 
-  std::unique_ptr<ZenohReply> latest_reply;
+  std::optional<ZenohReply> latest_reply;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (this->is_shutdown() || reply_queue_.empty()) {
-      // This tells rcl that the check for a new message was done, but no messages have come in yet.
       return RMW_RET_OK;
     }
-    latest_reply = std::move(reply_queue_.front());
-    reply_queue_.pop_front();
+    reply_queue_.pop_front(latest_reply);
+    if (reply_queue_.empty()) {
+      has_data_.store(false, std::memory_order_release);
+    }
   }
 
   const auto & reply = latest_reply->get_sample();
-
   if (!reply.is_ok()) {
     RMW_SET_ERROR_MSG("invalid reply sample");
     return RMW_RET_ERROR;
   }
 
   const zenoh::Sample & sample = reply.get_ok();
+  auto raw_attachment = sample.get_attachment();
+  if (!raw_attachment.has_value()) {
+    RMW_ZENOH_LOG_DEBUG_NAMED(
+      "rmw_zenoh_cpp",
+      "ClientData take_response attachment is empty");
+    return RMW_RET_ERROR;
+  }
 
-  // Borrow contiguous slice directly when possible; linearize only if fragmented.
-  std::vector<uint8_t> payload_scratch;
+  AttachmentData attachment;
+  if (!AttachmentData::try_parse(raw_attachment.value().get(), attachment)) {
+    RMW_SET_ERROR_MSG("Invalid attachment in client response");
+    return RMW_RET_ERROR;
+  }
+  if (attachment.sequence_number() < 0) {
+    RMW_SET_ERROR_MSG("Failed to get sequence_number from client call attachment");
+    return RMW_RET_ERROR;
+  }
+  if (attachment.source_timestamp() < 0) {
+    RMW_SET_ERROR_MSG("Failed to get source_timestamp from client call attachment");
+    return RMW_RET_ERROR;
+  }
+
   const auto [payload_ptr, payload_size] = borrowed_payload_view(
-    sample.get_payload(), payload_scratch);
+    sample.get_payload(), thread_local_deser_scratch());
   if (payload_ptr == nullptr || payload_size == 0) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
@@ -287,18 +431,8 @@ rmw_ret_t ClientData::take_response(
     return RMW_RET_ERROR;
   }
 
-  // Fill in the request_header
-  if (!sample.get_attachment().has_value()) {
-    RMW_ZENOH_LOG_DEBUG_NAMED(
-      "rmw_zenoh_cpp",
-      "ClientData take_request attachment is empty");
-    return RMW_RET_ERROR;
-  }
-
   eprosima::fastcdr::FastBuffer fastbuffer(
     reinterpret_cast<char *>(const_cast<uint8_t *>(payload_ptr)), payload_size);
-
-  // Object that serializes the data
   rmw_zenoh_cpp::Cdr deser(fastbuffer);
   if (!response_type_support_->deserialize_ros_message(
       deser.get_cdr(),
@@ -309,25 +443,12 @@ rmw_ret_t ClientData::take_response(
     return RMW_RET_ERROR;
   }
 
-  rmw_zenoh_cpp::AttachmentData attachment(std::move(sample.get_attachment().value().get()));
   request_header->request_id.sequence_number = attachment.sequence_number();
-  if (request_header->request_id.sequence_number < 0) {
-    RMW_SET_ERROR_MSG("Failed to get sequence_number from client call attachment");
-    return RMW_RET_ERROR;
-  }
   request_header->source_timestamp = attachment.source_timestamp();
-  if (request_header->source_timestamp < 0) {
-    RMW_SET_ERROR_MSG("Failed to get source_timestamp from client call attachment");
-    return RMW_RET_ERROR;
-  }
-  memcpy(
-    request_header->request_id.writer_guid,
-    attachment.copy_gid().data(),
-    16);
+  std::memcpy(request_header->request_id.writer_guid, attachment.gid().data(), 16);
   request_header->received_timestamp = latest_reply->get_received_timestamp();
 
   *taken = true;
-
   return RMW_RET_OK;
 }
 
@@ -341,116 +462,105 @@ rmw_ret_t ClientData::send_request(
   }
 
   rcutils_allocator_t * allocator = &rmw_node_->context->options.allocator;
-  rmw_context_impl_s * context_impl = static_cast<rmw_context_impl_s *>(rmw_node_->context->impl);
-  if (context_impl == nullptr) {
+  if (rmw_node_->context->impl == nullptr) {
     return RMW_RET_INVALID_ARGUMENT;
   }
 
-  const size_t max_data_length = (
-    request_type_support_->get_estimated_serialized_size(
-      ros_request, request_type_support_impl_));
+  const size_t exact_data_length = request_type_support_->get_estimated_serialized_size(
+    ros_request, request_type_support_impl_);
 
-  uint8_t * request_bytes = nullptr;
-  std::optional<BufferPool::Buffer> pool_buf;
-  if (buffer_pool_ != nullptr) {
-    pool_buf = buffer_pool_->allocate(max_data_length);
-  }
-  if (pool_buf.has_value() && pool_buf->data != nullptr) {
-    request_bytes = pool_buf->data;
-  } else {
-    request_bytes = static_cast<uint8_t *>(allocator->allocate(
-        max_data_length, allocator->state));
-    if (request_bytes == nullptr) {
-      RMW_SET_ERROR_MSG("failed allocate request message bytes");
+  std::optional<zenoh::ZShmMut> shm_buf = try_allocate_shm(exact_data_length);
+  zenoh::Bytes payload;
+
+  if (!shm_buf.has_value() && exact_data_length <= kSmallMessageStackThreshold) {
+    alignas(8) uint8_t stack_buf[kSmallMessageStackThreshold];
+    eprosima::fastcdr::FastBuffer fastbuffer(
+      reinterpret_cast<char *>(stack_buf), exact_data_length);
+    Cdr ser(fastbuffer);
+    if (!request_type_support_->serialize_ros_message(
+        ros_request, ser.get_cdr(), request_type_support_impl_))
+    {
       return RMW_RET_ERROR;
     }
-  }
-  auto always_free_request_bytes = rcpputils::make_scope_exit(
-    [request_bytes, allocator, &pool_buf, & buffer_pool = buffer_pool_]() {
-      if (pool_buf.has_value() && pool_buf->data != nullptr && buffer_pool != nullptr) {
-        buffer_pool->deallocate(*pool_buf);
-        return;
-      }
-      allocator->deallocate(request_bytes, allocator->state);
-    });
-
-  // Serialize directly into the pooled/allocated buffer and transfer ownership without copying.
-  eprosima::fastcdr::FastBuffer fastbuffer(
-    reinterpret_cast<char *>(request_bytes), max_data_length);
-  Cdr ser(fastbuffer);
-  if (!request_type_support_->serialize_ros_message(
-      ros_request,
-      ser.get_cdr(),
-      request_type_support_impl_))
-  {
-    return RMW_RET_ERROR;
-  }
-  const size_t data_length = ser.get_serialized_data_length();
-  *sequence_id = static_cast<int64_t>(sequence_number_.fetch_add(1, std::memory_order_relaxed));
-
-  auto opts = zenoh::Querier::GetOptions::create_default();
-  const int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
-  opts.attachment = rmw_zenoh_cpp::AttachmentData(
-    *sequence_id, source_timestamp, entity_->copy_gid()).serialize_to_zbytes();
-
-  if (pool_buf.has_value() && pool_buf->data != nullptr) {
-    opts.payload = buffer_pool_->make_zbytes(*pool_buf, data_length);
+    payload = make_zbytes_copy(stack_buf, ser.get_serialized_data_length());
   } else {
-    opts.payload = make_zbytes_from_allocator(request_bytes, data_length, allocator);
-  }
-  always_free_request_bytes.cancel();
-
-  std::weak_ptr<rmw_zenoh_cpp::ClientData> client_data = shared_from_this();
-  zenoh::ZResult result;
-  std::string parameters;
-  querier_.get(
-    parameters,
-    [client_data](const zenoh::Reply & reply) {
-      if (!reply.is_ok()) {
-        auto reply_err_str = reply.get_err().get_payload().as_string();
-        auto locked_client_data = client_data.lock();
-        if (locked_client_data != nullptr && locked_client_data->entity_ != nullptr) {
-          const auto & topic_info = locked_client_data->entity_->topic_info();
-          if (topic_info.has_value()) {
-            RMW_ZENOH_LOG_ERROR_NAMED(
-              "rmw_zenoh_cpp",
-              "z_reply_is_ok returned False Reason: %s for service '%s'",
-              reply_err_str.c_str(), topic_info->name_.c_str());
-          } else {
-            RMW_ZENOH_LOG_ERROR_NAMED(
-              "rmw_zenoh_cpp",
-              "z_reply_is_ok returned False Reason: %s",
-              reply_err_str.c_str());
-          }
-        } else {
-          RMW_ZENOH_LOG_ERROR_NAMED(
-            "rmw_zenoh_cpp",
-            "z_reply_is_ok returned False Reason: %s",
-            reply_err_str.c_str());
+    uint8_t * request_bytes = nullptr;
+    size_t buf_length = exact_data_length;
+    std::optional<BufferPool::Buffer> pool_buf;
+    if (shm_buf.has_value()) {
+      request_bytes = reinterpret_cast<uint8_t *>(shm_buf->data());
+      buf_length = shm_buf->len();
+    } else {
+      if (buffer_pool_ != nullptr) {
+        pool_buf = buffer_pool_->allocate(exact_data_length);
+      }
+      if (pool_buf.has_value() && pool_buf->data != nullptr) {
+        request_bytes = pool_buf->data;
+      } else {
+        request_bytes = static_cast<uint8_t *>(allocator->allocate(
+            exact_data_length, allocator->state));
+        if (request_bytes == nullptr) {
+          RMW_SET_ERROR_MSG("failed allocate request message bytes");
+          return RMW_RET_ERROR;
         }
-        return;
       }
-      const zenoh::Sample & sample = reply.get_ok();
+    }
+    auto always_free_request_bytes = rcpputils::make_scope_exit(
+      [request_bytes, allocator, &shm_buf, &pool_buf, & buffer_pool = buffer_pool_]() {
+        if (shm_buf.has_value()) {
+          return;
+        }
+        if (pool_buf.has_value() && pool_buf->data != nullptr && buffer_pool != nullptr) {
+          buffer_pool->deallocate(*pool_buf);
+          return;
+        }
+        allocator->deallocate(request_bytes, allocator->state);
+      });
 
-      auto sub_data = client_data.lock();
-      if (sub_data == nullptr) {
-        RMW_ZENOH_LOG_ERROR_NAMED(
-          "rmw_zenoh_cpp",
-          "Unable to obtain ClientData from data for %s.",
-          std::string(sample.get_keyexpr().as_string_view()).c_str());
-        return;
+    eprosima::fastcdr::FastBuffer fastbuffer(
+      reinterpret_cast<char *>(request_bytes), buf_length);
+    Cdr ser(fastbuffer);
+    if (!request_type_support_->serialize_ros_message(
+        ros_request, ser.get_cdr(), request_type_support_impl_))
+    {
+      return RMW_RET_ERROR;
+    }
+    const size_t data_length = ser.get_serialized_data_length();
+    if (shm_buf.has_value()) {
+      if (data_length < shm_buf->len()) {
+        std::memset(request_bytes + data_length, 0, shm_buf->len() - data_length);
       }
+      payload = zenoh::Bytes(std::move(*shm_buf));
+    } else if (pool_buf.has_value() && pool_buf->data != nullptr) {
+      payload = buffer_pool_->make_zbytes(*pool_buf, data_length);
+    } else {
+      payload = make_zbytes_from_allocator(request_bytes, data_length, allocator);
+    }
+    always_free_request_bytes.cancel();
+  }
 
-      if (sub_data->is_shutdown()) {
-        return;
-      }
+  if (!try_enter_io()) {
+    return RMW_RET_OK;
+  }
 
-      sub_data->add_new_reply(
-        std::make_unique<rmw_zenoh_cpp::ZenohReply>(reply, get_system_time_in_ns()));
-    },
-    zenoh::closures::none,
-    std::move(opts),
-    &result);
+  *sequence_id = static_cast<int64_t>(sequence_number_.fetch_add(1, std::memory_order_relaxed));
+  const int64_t source_timestamp = rmw_zenoh_cpp::get_system_time_in_ns();
+  zenoh::Bytes attachment = AttachmentData::serialize_from_template(
+    attachment_template_, *sequence_id, source_timestamp);
+
+  reply_ctx_->refcount.fetch_add(1, std::memory_order_relaxed);
+  ::z_owned_closure_reply_t c_closure;
+  ::z_closure_reply(&c_closure, &client_reply_c_call, &client_reply_c_drop, reply_ctx_);
+
+  ::z_querier_get_options_t c_opts;
+  ::z_querier_get_options_default(&c_opts);
+  c_opts.payload = zenoh::interop::as_moved_c_ptr(payload);
+  c_opts.attachment = zenoh::interop::as_moved_c_ptr(attachment);
+
+  const zenoh::ZResult result = ::z_querier_get(
+    zenoh::interop::as_loaned_c_ptr(querier_), "", ::z_move(c_closure), &c_opts);
+  leave_io();
+
   if (result != Z_OK) {
     RMW_ZENOH_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
@@ -468,8 +578,11 @@ ClientData::~ClientData()
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",
       "Error destructing client /%s.",
-      entity_->topic_info().value().name_.c_str()
-    );
+      entity_->topic_info().value().name_.c_str());
+  }
+  if (reply_ctx_ != nullptr) {
+    reply_ctx_->release();
+    reply_ctx_ = nullptr;
   }
 }
 
@@ -478,7 +591,6 @@ void ClientData::set_on_new_response_callback(
   rmw_event_callback_t callback,
   const void * user_data)
 {
-  // No mutex_ here: data_callback_mgr_ has its own synchronization.
   data_callback_mgr_.set_callback(user_data, std::move(callback));
 }
 
@@ -487,11 +599,10 @@ bool ClientData::queue_has_data_and_attach_condition_if_not(
   rmw_wait_set_data_t * wait_set_data)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!reply_queue_.empty()) {
+  if (!is_shutdown_.load(std::memory_order_acquire) && !reply_queue_.empty()) {
     return true;
   }
   wait_set_data_.insert(wait_set_data);
-
   return false;
 }
 
@@ -500,26 +611,35 @@ bool ClientData::detach_condition_and_queue_is_empty(rmw_wait_set_data_t * wait_
 {
   std::lock_guard<std::mutex> lock(mutex_);
   wait_set_data_.erase(wait_set_data);
-
-  return reply_queue_.empty();
+  return is_shutdown_.load(std::memory_order_acquire) || reply_queue_.empty();
 }
 
 ///=============================================================================
 rmw_ret_t ClientData::shutdown()
 {
-  rmw_ret_t ret = RMW_RET_OK;
-  bool expected = false;
-  if (!is_shutdown_.compare_exchange_strong(
-      expected, true, std::memory_order_acq_rel,
-      std::memory_order_relaxed))
-  {
+  const size_t prev = in_flight_.fetch_or(kShutdownBit, std::memory_order_acq_rel);
+  if ((prev & kShutdownBit) != 0) {
     return RMW_RET_OK;
   }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    is_shutdown_.store(true, std::memory_order_release);
+    has_data_.store(false, std::memory_order_release);
+  }
 
-  // Unregister this node from the ROS graph.
-  if (initialized_) {
-    zenoh::ZResult result;
+  if ((prev & ~kShutdownBit) != 0) {
+    std::unique_lock<std::mutex> lock(shutdown_mutex_);
+    shutdown_cv_.wait(
+      lock, [this]() {
+        return (in_flight_.load(std::memory_order_acquire) & ~kShutdownBit) == 0;
+      });
+  }
+
+  rmw_ret_t ret = RMW_RET_OK;
+  if (token_.has_value()) {
+    zenoh::ZResult result = Z_OK;
     std::move(token_).value().undeclare(&result);
+    token_.reset();
     if (result != Z_OK) {
       RMW_ZENOH_LOG_ERROR_NAMED(
         "rmw_zenoh_cpp",
@@ -527,8 +647,9 @@ rmw_ret_t ClientData::shutdown()
       ret = RMW_RET_ERROR;
     }
   }
-  zenoh::ZResult result;
+  zenoh::ZResult result = Z_OK;
   std::move(querier_).undeclare(&result);
+  sess_.reset();
   if (result != Z_OK) {
     RMW_ZENOH_LOG_ERROR_NAMED(
       "rmw_zenoh_cpp",

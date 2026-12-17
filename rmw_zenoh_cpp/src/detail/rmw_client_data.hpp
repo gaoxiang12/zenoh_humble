@@ -17,21 +17,19 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 
 #include <zenoh.hxx>
 
+#include "attachment_helpers.hpp"
 #include "event.hpp"
 #include "liveliness_utils.hpp"
-#include "message_type_support.hpp"
 #include "service_type_support.hpp"
 #include "type_support_common.hpp"
 #include "zenoh_utils.hpp"
@@ -43,12 +41,20 @@
 
 namespace rmw_zenoh_cpp
 {
-
 ///=============================================================================
 class ClientData final : public std::enable_shared_from_this<ClientData>
 {
+private:
+  class PassKey
+  {
+    friend class ClientData;
+    PassKey() = default;
+  };
+
 public:
-  // Make a shared_ptr of ClientData.
+  struct ReplyContext;
+
+  // Make a shared_ptr of ClientData (single allocation with PassKey).
   static std::shared_ptr<ClientData> make(
     std::shared_ptr<zenoh::Session> session,
     const rmw_node_t * const node,
@@ -60,6 +66,19 @@ public:
     const rosidl_service_type_support_t * type_support,
     const rmw_qos_profile_t * qos_profile);
 
+  ClientData(
+    PassKey,
+    const rmw_node_t * rmw_node,
+    const rmw_client_t * client,
+    std::shared_ptr<liveliness::Entity> entity,
+    std::shared_ptr<zenoh::Session> sess,
+    zenoh::Querier querier,
+    zenoh::LivelinessToken token,
+    const void * request_type_support_impl,
+    const void * response_type_support_impl,
+    std::unique_ptr<RequestTypeSupport> request_type_support,
+    std::unique_ptr<ResponseTypeSupport> response_type_support);
+
   // Borrow the immutable TopicInfo owned by this ClientData's Entity.
   const liveliness::TopicInfo & topic_info() const;
 
@@ -70,7 +89,13 @@ public:
   std::array<uint8_t, 16> copy_gid() const;
 
   // Add a new ZenohReply to the queue.
-  void add_new_reply(std::unique_ptr<rmw_zenoh_cpp::ZenohReply> reply);
+  void add_new_reply(ZenohReply && reply);
+
+  // Lock-free readiness hint for rmw_wait() pre-scans and zero-timeout calls.
+  bool has_data() const noexcept
+  {
+    return has_data_.load(std::memory_order_acquire);
+  }
 
   // Take a ROS service response.
   rmw_ret_t take_response(
@@ -101,45 +126,55 @@ public:
   // Check if this ClientData is shutdown.
   bool is_shutdown() const;
 
+  // Handle incoming reply from the C closure trampoline.
+  static void on_reply_trampoline(const zenoh::Reply & reply, void * context);
+
   // Destructor.
   ~ClientData();
 
 private:
-  // Constructor.
-  ClientData(
-    const rmw_node_t * rmw_node,
-    const rmw_client_t * client,
-    std::shared_ptr<liveliness::Entity> entity,
-    std::shared_ptr<zenoh::Session> sess,
-    zenoh::Querier querier_,
-    const void * request_type_support_impl,
-    const void * response_type_support_impl,
-    std::shared_ptr<RequestTypeSupport> request_type_support,
-    std::shared_ptr<ResponseTypeSupport> response_type_support);
+  static constexpr size_t kShutdownBit = size_t{1} << (sizeof(size_t) * 8 - 1);
 
-  // Internal mutex.
+  bool init_reply_context();
+  bool try_enter_io() noexcept;
+  void leave_io() noexcept;
+  std::optional<zenoh::ZShmMut> try_allocate_shm(size_t size);
+
+  // Lock-free in-flight counter guarding querier_/sess_ against shutdown().
+  std::atomic<size_t> in_flight_{0};
+  std::mutex shutdown_mutex_;
+  std::condition_variable shutdown_cv_;
+  // Internal mutex protecting reply_queue_ and wait_set_data_.
   mutable std::mutex mutex_;
+  // Lock-free mirror of (!is_shutdown_ && !reply_queue_.empty()).
+  std::atomic<bool> has_data_{false};
   // The parent node.
   const rmw_node_t * rmw_node_;
   // The rmw client.
   const rmw_client_t * rmw_client_;
   // The Entity generated for the service.
   std::shared_ptr<liveliness::Entity> entity_;
+  // Pre-populated 33-byte attachment suffix containing GID.
+  AttachmentData::SerializedTemplate attachment_template_;
   // A shared session.
   std::shared_ptr<zenoh::Session> sess_;
-  // Zenoh querier
+  // Zenoh querier.
   zenoh::Querier querier_;
   // Liveliness token for the service.
   std::optional<zenoh::LivelinessToken> token_;
+  // Persistent refcounted callback context shared across all z_querier_get() calls.
+  ReplyContext * reply_ctx_{nullptr};
   // Type support fields.
   const void * request_type_support_impl_;
   const void * response_type_support_impl_;
-  std::shared_ptr<RequestTypeSupport> request_type_support_;
-  std::shared_ptr<ResponseTypeSupport> response_type_support_;
-  // Cached serialization buffer pool from context.
+  std::unique_ptr<RequestTypeSupport> request_type_support_;
+  std::unique_ptr<ResponseTypeSupport> response_type_support_;
+  // Cached context-owned resources.
+  std::shared_ptr<ShmContext> shm_;
+  bool shm_rpc_enabled_{false};
   std::shared_ptr<BufferPool> buffer_pool_;
-  // Deque to store the replies in the order they arrive.
-  std::deque<std::unique_ptr<rmw_zenoh_cpp::ZenohReply>> reply_queue_;
+  // Value-stored queue for replies in arrival order.
+  BoundedQueue<ZenohReply> reply_queue_;
   // Wait set data.
   WaitSetDataSet wait_set_data_;
   // Data callback manager.
@@ -148,8 +183,6 @@ private:
   std::atomic<size_t> sequence_number_;
   // Shutdown flag.
   std::atomic<bool> is_shutdown_;
-  // Whether the object has ever successfully been initialized.
-  bool initialized_;
 };
 using ClientDataPtr = std::shared_ptr<ClientData>;
 using ClientDataConstPtr = std::shared_ptr<const ClientData>;

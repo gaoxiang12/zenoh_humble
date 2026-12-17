@@ -12,64 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "attachment_helpers.hpp"
+
 #include <array>
-#include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <string>
-#include <utility>
 
 #include <zenoh.hxx>
 
-#include "rmw/types.h"
-
-#include "attachment_helpers.hpp"
-#include "liveliness_utils.hpp"
-
 namespace rmw_zenoh_cpp
 {
-
-AttachmentData::AttachmentData(
-  const int64_t sequence_number,
-  const int64_t source_timestamp,
-  const std::array<uint8_t, 16> source_gid)
-: sequence_number_(sequence_number),
-  source_timestamp_(source_timestamp),
-  source_gid_(source_gid)
-{
-}
-
-AttachmentData::AttachmentData(AttachmentData && data)
-{
-  sequence_number_ = std::move(data.sequence_number_);
-  source_timestamp_ = std::move(data.source_timestamp_);
-  source_gid_ = data.source_gid_;
-}
-
-///=============================================================================
-int64_t AttachmentData::sequence_number() const
-{
-  return sequence_number_;
-}
-
-///=============================================================================
-int64_t AttachmentData::source_timestamp() const
-{
-  return source_timestamp_;
-}
-
-///=============================================================================
-std::array<uint8_t, 16> AttachmentData::copy_gid() const
-{
-  return source_gid_;
-}
-
 namespace
 {
-constexpr std::size_t kGidSize = 16;
-constexpr std::size_t kAttachmentSize = sizeof(int64_t) + sizeof(int64_t) + 1 + kGidSize;
-
-inline void write_le64(uint8_t * dst, uint64_t val)
+inline void write_le64(uint8_t * dst, uint64_t val) noexcept
 {
   dst[0] = static_cast<uint8_t>(val & 0xFFu);
   dst[1] = static_cast<uint8_t>((val >> 8) & 0xFFu);
@@ -81,7 +37,7 @@ inline void write_le64(uint8_t * dst, uint64_t val)
   dst[7] = static_cast<uint8_t>((val >> 56) & 0xFFu);
 }
 
-inline uint64_t read_le64(const uint8_t * src)
+inline uint64_t read_le64(const uint8_t * src) noexcept
 {
   return static_cast<uint64_t>(src[0]) |
          (static_cast<uint64_t>(src[1]) << 8) |
@@ -94,41 +50,66 @@ inline uint64_t read_le64(const uint8_t * src)
 }
 }  // namespace
 
-zenoh::Bytes AttachmentData::serialize_to_zbytes()
+zenoh::Bytes AttachmentData::serialize_from_template(
+  const SerializedTemplate & tmpl,
+  int64_t sequence_number,
+  int64_t source_timestamp) noexcept
 {
-  uint8_t buf[kAttachmentSize];
+  uint8_t buf[kSerializedSize];
+  write_le64(buf, static_cast<uint64_t>(sequence_number));
+  write_le64(buf + 8, static_cast<uint64_t>(source_timestamp));
+  std::memcpy(buf + 16, tmpl.data() + 16, 1 + kGidSize);
+
+  zenoh::Bytes bytes;
+  ::z_bytes_copy_from_buf(zenoh::interop::as_owned_c_ptr(bytes), buf, kSerializedSize);
+  return bytes;
+}
+
+zenoh::Bytes AttachmentData::serialize_to_zbytes() const noexcept
+{
+  uint8_t buf[kSerializedSize];
   write_le64(buf, static_cast<uint64_t>(this->sequence_number_));
   write_le64(buf + 8, static_cast<uint64_t>(this->source_timestamp_));
   buf[16] = static_cast<uint8_t>(kGidSize);
   std::memcpy(buf + 17, this->source_gid_.data(), kGidSize);
 
   zenoh::Bytes bytes;
-  ::z_bytes_copy_from_buf(zenoh::interop::as_owned_c_ptr(bytes), buf, kAttachmentSize);
+  ::z_bytes_copy_from_buf(zenoh::interop::as_owned_c_ptr(bytes), buf, kSerializedSize);
   return bytes;
 }
 
-AttachmentData::AttachmentData(const zenoh::Bytes & bytes)
+bool AttachmentData::try_parse(const zenoh::Bytes & bytes, AttachmentData & out) noexcept
 {
-  uint8_t tmp[kAttachmentSize];
+  uint8_t tmp[kSerializedSize];
   const uint8_t * ptr = nullptr;
 #if defined(Z_FEATURE_UNSTABLE_API)
-  auto view = bytes.get_contiguous_view();
-  if (view.has_value() && view->len >= kAttachmentSize) {
-    ptr = view->data;
+  ::z_view_slice_t view;
+  if (::z_bytes_get_contiguous_view(zenoh::interop::as_loaned_c_ptr(bytes), &view) == Z_OK) {
+    if (::z_slice_len(::z_loan(view)) >= kSerializedSize) {
+      ptr = ::z_slice_data(::z_loan(view));
+    }
   }
 #endif
   if (ptr == nullptr) {
-    auto reader = bytes.reader();
-    if (reader.read(tmp, kAttachmentSize) != kAttachmentSize) {
-      throw std::runtime_error("Invalid attachment size");
+    ::z_bytes_reader_t reader = ::z_bytes_get_reader(zenoh::interop::as_loaned_c_ptr(bytes));
+    if (::z_bytes_reader_read(&reader, tmp, kSerializedSize) != kSerializedSize) {
+      return false;
     }
     ptr = tmp;
   }
   if (ptr[16] != kGidSize) {
-    throw std::runtime_error("Invalid attachment GID length");
+    return false;
   }
-  this->sequence_number_ = static_cast<int64_t>(read_le64(ptr));
-  this->source_timestamp_ = static_cast<int64_t>(read_le64(ptr + 8));
-  std::memcpy(this->source_gid_.data(), ptr + 17, kGidSize);
+  out.sequence_number_ = static_cast<int64_t>(read_le64(ptr));
+  out.source_timestamp_ = static_cast<int64_t>(read_le64(ptr + 8));
+  std::memcpy(out.source_gid_.data(), ptr + 17, kGidSize);
+  return true;
+}
+
+AttachmentData::AttachmentData(const zenoh::Bytes & bytes)
+{
+  if (!try_parse(bytes, *this)) {
+    throw std::runtime_error("Invalid attachment data");
+  }
 }
 }  // namespace rmw_zenoh_cpp

@@ -1,0 +1,188 @@
+////
+//// High-performance / low-latency session configuration template for rmw_zenoh_cpp.
+//// Enable via:
+////   export ZENOH_SESSION_CONFIG_URI=$(ros2 pkg prefix rmw_zenoh_cpp)/share/rmw_zenoh_cpp/config/HIGH_PERF_RMW_ZENOH_SESSION_CONFIG.json5
+//// Pair with HIGH_PERF_RMW_ZENOH_ROUTER_CONFIG.json5 for rmw_zenohd.
+//// Optional runtime tuning:
+////   export RMW_ZENOH_EXPRESS=1          # set is_express on pub/client/service (skip batch wait)
+////   export ZENOH_RUNTIME=...            # tune Tokio worker thread counts for high process density
+////   export RMW_ZENOH_DISABLE_GRAPH_CACHE=1  # skip @ros2_lv discovery on fixed-topology nodes
+//// Note: ensure /dev/shm has enough space (pool_size per process when mode is "init").
+//// For large process counts (e.g. 50+), consider switching mode to "client" (O(N) router star)
+//// and/or collapsing tightly coupled nodes into a ComposableNodeContainer with intra-process comms.
+////
+{
+  mode: "peer",
+  connect: {
+    timeout_ms: { router: -1, peer: -1, client: 0 },
+    endpoints: [
+      "tcp/127.0.0.1:7447",
+      // For client-mode same-host deployment with a unixsock router listener:
+      // "unixsock-stream//tmp/rmw_zenohd.sock",
+    ],
+    exit_on_failure: { router: false, peer: false, client: true },
+    retry: {
+      period_init_ms: 1000,
+      period_max_ms: 4000,
+      period_increase_factor: 2,
+    },
+  },
+  listen: {
+    timeout_ms: 0,
+    endpoints: [
+      "tcp/127.0.0.1:0",
+    ],
+    exit_on_failure: true,
+    retry: {
+      period_init_ms: 1000,
+      period_max_ms: 4000,
+      period_increase_factor: 2,
+    },
+  },
+  open: {
+    return_conditions: {
+      connect_scouted: true,
+      declares: true,
+    },
+  },
+  scouting: {
+    timeout: 3000,
+    delay: 500,
+    multicast: {
+      enabled: false,
+      address: "224.0.0.224:7446",
+      interface: "auto",
+      ttl: 1,
+      autoconnect: { router: [], peer: ["router", "peer", "client"], client: ["router", "peer", "client"] },
+      autoconnect_strategy: { peer: { to_router: "always", to_peer: "greater-zid" } },
+      listen: { router: true, peer: true, client: true },
+    },
+    gossip: {
+      enabled: true,
+      multihop: false,
+      target: { router: ["router", "peer"], peer: ["router"] },
+      autoconnect: { router: [], peer: ["router", "peer"] },
+      autoconnect_strategy: { peer: { to_router: "always", to_peer: "greater-zid" } },
+    },
+  },
+  /// Keep enabled when any TRANSIENT_LOCAL publisher (AdvancedPublisher cache) is used.
+  /// Pure-VOLATILE deployments may set enabled: false to skip HLC timestamping.
+  timestamping: {
+    enabled: { router: true, peer: true, client: true },
+    drop_future_timestamp: false,
+  },
+  queries_default_timeout: 600000,
+  routing: {
+    router: {
+      linkstate: {},
+    },
+    interests: {
+      timeout: 10000,
+    },
+  },
+  region_name: null,
+  gateway: {
+    south: "auto",
+  },
+  // Example per-topic low-latency/priority override:
+  // qos: {
+  //   publication: [
+  //     {
+  //       key_exprs: ["0/cmd_vel/**", "0/control/**"],
+  //       config: {
+  //         priority: "real_time",
+  //         express: true,
+  //       },
+  //     },
+  //   ],
+  // },
+  transport: {
+    unicast: {
+      open_timeout: 60000,
+      accept_timeout: 60000,
+      accept_pending: 10000,
+      max_sessions: 10000,
+      max_links: 1,
+      /// For ultra-low-latency links where every non-SHM payload fits in batch_size (no fragmentation),
+      /// set lowlatency: true together with qos: { enabled: false } on all communicating sessions.
+      lowlatency: false,
+      qos: {
+        enabled: true,
+      },
+      compression: {
+        enabled: false,
+      },
+    },
+    multicast: {
+      join_interval: 2500,
+      max_sessions: 1000,
+      qos: {
+        enabled: false,
+      },
+      compression: {
+        enabled: false,
+      },
+    },
+    link: {
+      tx: {
+        sequence_number_resolution: "32bit",
+        lease: 60000,
+        keep_alive: 2,
+        batch_size: 65535,
+        queue: {
+          size: {
+            control: 2,
+            real_time: 4,
+            interactive_high: 4,
+            interactive_low: 2,
+            data_high: 8,
+            data: 16,
+            data_low: 4,
+            background: 2,
+          },
+          congestion_control: {
+            drop: {
+              wait_before_drop: 1000,
+              max_wait_before_drop_fragments: 50000,
+            },
+            block: {
+              wait_before_close: 60000000,
+            },
+          },
+          batching: {
+            enabled: false,
+            time_limit: 1,
+          },
+          allocation: {
+            mode: "init",
+          },
+        },
+      },
+      rx: {
+        buffer_size: 4194304,
+        max_message_size: 1073741824,
+      },
+      tcp: {
+        so_rcvbuf: 4194304,
+        so_sndbuf: 4194304,
+      },
+    },
+    shared_memory: {
+      enabled: true,
+      mode: "init",
+      transport_optimization: {
+        enabled: true,
+        pool_size: 50331648,
+        message_size_threshold: 4096,
+        messages: ["put"],
+      },
+    },
+  },
+  adminspace: {
+    enabled: false,
+    permissions: {
+      read: false,
+      write: false,
+    },
+  },
+}

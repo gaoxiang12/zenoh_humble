@@ -65,18 +65,18 @@ namespace
 {
 // Helper function to create a copy of a string after removing any
 // leading or trailing slashes.
-std::string strip_slashes(const std::string & str)
+std::string_view strip_slashes(std::string_view str) noexcept
 {
-  std::string ret = str;
-  std::size_t start = 0;
-  std::size_t end = str.length() - 1;
-  if (str[0] == '/') {
-    ++start;
+  if (str.empty()) {
+    return str;
   }
-  if (str[end] == '/') {
-    --end;
+  if (str.front() == '/') {
+    str.remove_prefix(1);
   }
-  return ret.substr(start, end - start + 1);
+  if (!str.empty() && str.back() == '/') {
+    str.remove_suffix(1);
+  }
+  return str;
 }
 }  // namespace
 ///=============================================================================
@@ -91,12 +91,16 @@ TopicInfo::TopicInfo(
   type_hash_(std::move(type_hash)),
   qos_(std::move(qos))
 {
-  topic_keyexpr_ = std::to_string(domain_id);
-  topic_keyexpr_ += "/";
-  topic_keyexpr_ += strip_slashes(name_);
-  topic_keyexpr_ += "/";
+  const std::string domain_str = std::to_string(domain_id);
+  const std::string_view stripped_name = strip_slashes(name_);
+  topic_keyexpr_.reserve(
+    domain_str.size() + 1 + stripped_name.size() + 1 + type_.size() + 1 + type_hash_.size());
+  topic_keyexpr_ += domain_str;
+  topic_keyexpr_ += '/';
+  topic_keyexpr_ += stripped_name;
+  topic_keyexpr_ += '/';
   topic_keyexpr_ += type_;
-  topic_keyexpr_ += "/";
+  topic_keyexpr_ += '/';
   topic_keyexpr_ += type_hash_;
 }
 
@@ -137,13 +141,32 @@ static const char SLASH_REPLACEMENT = '%';
 static const char QOS_DELIMITER = ':';
 static const char QOS_COMPONENT_DELIMITER = ',';
 
-static const std::unordered_map<EntityType, std::string> entity_to_str = {
-  {EntityType::Node, NODE_STR},
-  {EntityType::Publisher, PUB_STR},
-  {EntityType::Subscription, SUB_STR},
-  {EntityType::Service, SRV_STR},
-  {EntityType::Client, CLI_STR}
-};
+const char * entity_type_to_cstr(EntityType type) noexcept
+{
+  switch (type) {
+    case EntityType::Node:
+      return NODE_STR;
+    case EntityType::Publisher:
+      return PUB_STR;
+    case EntityType::Subscription:
+      return SUB_STR;
+    case EntityType::Service:
+      return SRV_STR;
+    case EntityType::Client:
+      return CLI_STR;
+    default:
+      return nullptr;
+  }
+}
+
+void append_mangled(std::string & dst, std::string_view src)
+{
+  const size_t offset = dst.size();
+  dst.append(src.data(), src.size());
+  std::replace(
+    dst.begin() + static_cast<std::ptrdiff_t>(offset), dst.end(), '/',
+    SLASH_REPLACEMENT);
+}
 
 std::optional<EntityType> parse_entity_type(std::string_view s) noexcept
 {
@@ -464,6 +487,24 @@ std::string subscription_token(size_t domain_id)
   return token;
 }
 
+bool keyexpr_matches_zid(std::string_view keyexpr, std::string_view zid) noexcept
+{
+  // Format: <ADMIN_SPACE>/<domainid>/<zid>/...
+  const size_t s0 = keyexpr.find(KEYEXPR_DELIMITER);
+  if (s0 == std::string_view::npos) {
+    return false;
+  }
+  const size_t s1 = keyexpr.find(KEYEXPR_DELIMITER, s0 + 1);
+  if (s1 == std::string_view::npos) {
+    return false;
+  }
+  const size_t start = s1 + 1;
+  const size_t s2 = keyexpr.find(KEYEXPR_DELIMITER, start);
+  const std::string_view seg = (s2 == std::string_view::npos) ?
+    keyexpr.substr(start) : keyexpr.substr(start, s2 - start);
+  return seg == zid;
+}
+
 ///=============================================================================
 Entity::Entity(
   std::string zid,
@@ -471,7 +512,8 @@ Entity::Entity(
   std::string id,
   EntityType type,
   NodeInfo node_info,
-  std::optional<TopicInfo> topic_info)
+  std::optional<TopicInfo> topic_info,
+  std::string prebuilt_keyexpr)
 : zid_(std::move(zid)),
   nid_(std::move(nid)),
   id_(std::move(id)),
@@ -479,41 +521,38 @@ Entity::Entity(
   node_info_(std::move(node_info)),
   topic_info_(std::move(topic_info))
 {
-  std::string keyexpr_parts[KEYEXPR_INDEX_MAX + 1] {};
-  keyexpr_parts[KeyexprIndex::AdminSpace] = ADMIN_SPACE;
-  keyexpr_parts[KeyexprIndex::DomainId] = std::to_string(node_info_.domain_id_);
-  keyexpr_parts[KeyexprIndex::Zid] = zid_;
-  keyexpr_parts[KeyexprIndex::Nid] = nid_;
-  keyexpr_parts[KeyexprIndex::Id] = id_;
-  keyexpr_parts[KeyexprIndex::EntityStr] = entity_to_str.at(type_);
-  // An empty namespace from rcl will contain "/" but zenoh does not allow keys with "//".
-  // Hence we mangle the empty namespace such that splitting the key
-  // will always result in 5 parts.
-  keyexpr_parts[KeyexprIndex::Enclave] = mangle_name(node_info_.enclave_);
-  keyexpr_parts[KeyexprIndex::Namespace] = mangle_name(node_info_.ns_);
-  keyexpr_parts[KeyexprIndex::NodeName] = mangle_name(node_info_.name_);
-  // If this entity has a topic info, append it to the token.
-  if (topic_info_.has_value()) {
-    const auto & topic_info = this->topic_info_.value();
-    keyexpr_parts[KeyexprIndex::TopicName] = mangle_name(topic_info.name_);
-    keyexpr_parts[KeyexprIndex::TopicType] = mangle_name(topic_info.type_);
-    keyexpr_parts[KeyexprIndex::TopicTypeHash] = mangle_name(topic_info.type_hash_);
-    keyexpr_parts[KeyexprIndex::TopicQoS] = qos_to_keyexpr(topic_info.qos_);
-  }
-
-  for (std::size_t i = 0; i < KEYEXPR_INDEX_MAX + 1; ++i) {
-    bool last = false;
-    if (!keyexpr_parts[i].empty()) {
-      this->liveliness_keyexpr_ += std::move(keyexpr_parts[i]);
+  if (!prebuilt_keyexpr.empty()) {
+    liveliness_keyexpr_ = std::move(prebuilt_keyexpr);
+  } else {
+    liveliness_keyexpr_.reserve(256);
+    liveliness_keyexpr_ += ADMIN_SPACE;
+    liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+    liveliness_keyexpr_ += std::to_string(node_info_.domain_id_);
+    liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+    liveliness_keyexpr_ += zid_;
+    liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+    liveliness_keyexpr_ += nid_;
+    liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+    liveliness_keyexpr_ += id_;
+    liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+    liveliness_keyexpr_ += entity_type_to_cstr(type_);
+    liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+    append_mangled(liveliness_keyexpr_, node_info_.enclave_);
+    liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+    append_mangled(liveliness_keyexpr_, node_info_.ns_);
+    liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+    append_mangled(liveliness_keyexpr_, node_info_.name_);
+    if (topic_info_.has_value()) {
+      const auto & ti = this->topic_info_.value();
+      liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+      append_mangled(liveliness_keyexpr_, ti.name_);
+      liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+      append_mangled(liveliness_keyexpr_, ti.type_);
+      liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+      append_mangled(liveliness_keyexpr_, ti.type_hash_);
+      liveliness_keyexpr_ += KEYEXPR_DELIMITER;
+      liveliness_keyexpr_ += qos_to_keyexpr(ti.qos_);
     }
-    if (i == KEYEXPR_INDEX_MAX || keyexpr_parts[i + 1].empty()) {
-      last = true;
-    }
-    if (last) {
-      break;
-    }
-    // Append the delimiter unless it is the last component.
-    this->liveliness_keyexpr_ += KEYEXPR_DELIMITER;
   }
 
   // Here we hash the complete std::string that comprises the liveliness keyexpression
@@ -543,7 +582,7 @@ std::shared_ptr<Entity> Entity::make(
     RCUTILS_SET_ERROR_MSG("Invalid id.");
     return nullptr;
   }
-  if (entity_to_str.find(type) == entity_to_str.end()) {
+  if (entity_type_to_cstr(type) == nullptr) {
     RCUTILS_SET_ERROR_MSG("Invalid entity type.");
     return nullptr;
   }
@@ -660,82 +699,8 @@ std::shared_ptr<Entity> Entity::make(std::string_view keyexpr)
         std::move(id),
         std::move(entity_type),
         NodeInfo{std::move(domain_id), std::move(ns), std::move(node_name), std::move(enclave)},
-        std::move(topic_info)});
-}
-
-///=============================================================================
-std::string Entity::zid() const
-{
-  return this->zid_;
-}
-
-///=============================================================================
-std::string Entity::nid() const
-{
-  return this->nid_;
-}
-
-///=============================================================================
-std::string Entity::id() const
-{
-  return this->id_;
-}
-
-///=============================================================================
-std::size_t Entity::gid_hash() const
-{
-  return this->gid_hash_;
-}
-
-///=============================================================================
-EntityType Entity::type() const
-{
-  return this->type_;
-}
-
-std::string Entity::node_namespace() const
-{
-  return this->node_info_.ns_;
-}
-
-std::string Entity::node_name() const
-{
-  return this->node_info_.name_;
-}
-
-std::string Entity::node_enclave() const
-{
-  return this->node_info_.enclave_;
-}
-
-///=============================================================================
-NodeInfo Entity::node_info() const
-{
-  return this->node_info_;
-}
-
-///=============================================================================
-const std::optional<TopicInfo> & Entity::topic_info() const
-{
-  return this->topic_info_;
-}
-
-///=============================================================================
-std::string Entity::liveliness_keyexpr() const
-{
-  return this->liveliness_keyexpr_;
-}
-
-///=============================================================================
-std::array<uint8_t, 16> Entity::copy_gid() const
-{
-  return gid_;
-}
-
-///=============================================================================
-bool Entity::operator==(const Entity & other) const
-{
-  return other.gid_hash() == gid_hash_;
+        std::move(topic_info),
+        std::string(keyexpr)});
 }
 
 ///=============================================================================
@@ -752,20 +717,4 @@ std::string demangle_name(const std::string & input)
   return demangle_sv(input);
 }
 }  // namespace liveliness
-
-///=============================================================================
-size_t hash_gid(const std::array<uint8_t, 16> & gid)
-{
-  uint64_t lo = 0;
-  uint64_t hi = 0;
-  std::memcpy(&lo, gid.data(), sizeof(lo));
-  std::memcpy(&hi, gid.data() + sizeof(lo), sizeof(hi));
-  uint64_t h = lo ^ (hi * 0x9e3779b97f4a7c15ULL);
-  h ^= h >> 30;
-  h *= 0xbf58476d1ce4e5b9ULL;
-  h ^= h >> 27;
-  h *= 0x94d049bb133111ebULL;
-  h ^= h >> 31;
-  return static_cast<size_t>(h);
-}
 }  // namespace rmw_zenoh_cpp
